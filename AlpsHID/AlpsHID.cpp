@@ -316,8 +316,13 @@ void AlpsHIDEventDriver::updateRecoveryGated(RecoveryAction action) {
         case RecoveryAction::InitialStart:
             if (power_state == RecoveryAction::InitialStart) {
                 power_state = RecoveryAction::PowerOn;
-                if (!initialiseDeviceWithRetry(0))
-                    IOLog("%s::%s Initial device setup failed\n", getName(), name);
+                if (!initialiseDeviceWithRetry(0)) {
+                    // Keep trying with the wake back-off instead of leaving the touchpad dead until
+                    // the next sleep/wake cycle (PowerOn is only acted on after a PowerOff)
+                    IOLog("%s::%s Initial device setup failed, retrying in the background\n", getName(), name);
+                    wake_attempt = 0;
+                    scheduleWakeAttempt();
+                }
             }
             break;
 
@@ -884,7 +889,8 @@ bool AlpsHIDEventDriver::u1_device_init() {
             pri_data.y_active_len_mm * 10, 32);
     }
 
-    geometry_valid = ret == kIOReturnSuccess;
+    // ret can only be an error here from the optional trackpoint setup; the geometry was read fine
+    geometry_valid = true;
     u1_button_count = pri_data.btn_cnt;
     has_stick = pri_data.has_sp != 0;
     setReady(true);
