@@ -102,9 +102,24 @@ struct alps_core_ops {
     void (*send_touch)(void* ctx, void* client, const struct alps_touch_event* event);
     void (*send_pointer)(void* ctx, void* client, const struct alps_pointer_event* event);
 
-    /* Writes the request, and for read also fetches and validates the reply into bytes. Called on the
-     * recovery context only. Returns 0 on success. */
-    int (*exchange_feature)(void* ctx, uint8_t id, uint8_t* bytes, size_t size, bool read);
+    /* Feature report transport, called on the recovery context only. The platform owns one reusable buffer;
+     * the core decides the order of operations and validates every reply (alps_exchange_feature in
+     * AlpsCore.c). All return 0 on success.
+     *   feature_begin        make sure the buffer holds size bytes and set its length to size
+     *   feature_data         the buffer's bytes (valid after a successful feature_begin)
+     *   feature_send         write the buffer as a feature report with this ID
+     *   feature_begin_reply  set the length to size, clear the buffer and reset the reply coverage
+     *   feature_receive      read the feature report with this ID into the buffer
+     *   feature_covers       whether the reply covers its first length bytes (see alps_covers) */
+    int (*feature_begin)(void* ctx, size_t size);
+    uint8_t* (*feature_data)(void* ctx);
+    int (*feature_send)(void* ctx, uint8_t id);
+    void (*feature_begin_reply)(void* ctx, size_t size);
+    int (*feature_receive)(void* ctx, uint8_t id);
+    bool (*feature_covers)(void* ctx, unsigned length);
+
+    /* Current lid state when no notification has arrived yet (true: closed) */
+    bool (*lid_query)(void* ctx);
 
     void (*sleep_ms)(void* ctx, uint32_t ms);
     int (*schedule_wake)(void* ctx, uint32_t ms);    /* returns 0 on success */
@@ -113,6 +128,11 @@ struct alps_core_ops {
     void (*set_geometry)(void* ctx, uint32_t logical_x, uint32_t logical_y, uint32_t physical_x, uint32_t physical_y);
     void (*log)(void* ctx, const char* fmt, va_list args);
 };
+
+/* Lid state values of alps_core.lid_state */
+#define ALPS_LID_OPEN 0
+#define ALPS_LID_CLOSED 1
+#define ALPS_LID_UNKNOWN 2
 
 enum alps_recovery_action {
     ALPS_ACTION_INITIAL_START,
@@ -139,6 +159,7 @@ struct alps_core {
     bool has_stick;
 
     /* Atomic */
+    unsigned lid_state;
     bool ready;
     bool touchpad_disabled;
     uint64_t key_time;
@@ -162,15 +183,28 @@ void alps_core_init(struct alps_core* core, const struct alps_core_ops* ops);
 bool alps_core_is_ready(const struct alps_core* core);
 
 /* Input path. data/len is the raw report starting at the report ID; len may exceed what the report needs
- * but must never be trusted beyond the buffer. lid_closed drops input after releasing the contacts once. */
+ * but must never be trusted beyond the buffer. While the lid is closed, input is dropped after the
+ * contacts were released once. */
 void alps_core_handle_report(struct alps_core* core, uint64_t timestamp, uint32_t report_id,
-                             const uint8_t* data, size_t len, bool lid_closed);
+                             const uint8_t* data, size_t len);
 
-/* VoodooInput client. set returns the previous client and the platform releases it. clear only acts when
- * the client matches and returns it (or NULL). take returns whatever is set. */
-void* alps_core_set_client(struct alps_core* core, void* client);
-void* alps_core_clear_client(struct alps_core* core, void* client);
-void* alps_core_take_client(struct alps_core* core);
+/* Lid state. A notification is authoritative and may arrive at any time; the snapshot taken when the
+ * platform registers for notifications only fills in a state that is still unknown, so a notification
+ * delivered during registration is never overwritten. While nothing is known, ops.lid_query decides. */
+void alps_core_lid_notification(struct alps_core* core, bool closed);
+void alps_core_lid_snapshot(struct alps_core* core, bool closed);
+bool alps_core_lid_closed(const struct alps_core* core);
+
+/* VoodooInput client ownership. The core holds one reference through ops.client_retain/client_release:
+ *   open     retains the new client, makes it current and releases the one it replaces (opening the
+ *            current client again keeps exactly one reference)
+ *   close    releases the client if it is the current one and returns true; otherwise false and the
+ *            platform handles the close itself
+ *   release  drops whatever client is current (stop and free)
+ * client returns the current client without a reference, for open-state queries. */
+void alps_core_open_client(struct alps_core* core, void* client);
+bool alps_core_close_client(struct alps_core* core, void* client);
+void alps_core_release_client(struct alps_core* core);
 void* alps_core_client(const struct alps_core* core);
 
 /* Keyboard touchpad key and key press time */

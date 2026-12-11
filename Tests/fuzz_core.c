@@ -24,13 +24,13 @@ static void do_report(struct fake* f) {
     static const uint8_t ids[] = { T4_INPUT_REPORT_ID, U1_ABSOLUTE_REPORT_ID, U1_ABSOLUTE_REPORT_ID_SECD, U1_SP_ABSOLUTE_REPORT_ID, 0x00, 0xff };
     const uint8_t id = ids[next_byte() % sizeof(ids)];
     const unsigned len = next_byte() % (sizeof(struct t4_input_report) + 1);
-    const bool lid = next_byte() & 1;
+    alps_core_lid_notification(&f->core, next_byte() & 1);
     /* exact-size copy: ASan flags any read beyond len */
     uint8_t* exact = (uint8_t*)malloc(len ? len : 1);
     REQUIRE(exact);
     for (unsigned i = 0; i < len; ++i)
         exact[i] = i == 0 ? id : next_byte();
-    alps_core_handle_report(&f->core, ts += next_byte() + 1, id, exact, len, lid);
+    alps_core_handle_report(&f->core, ts += next_byte() + 1, id, exact, len);
     free(exact);
 }
 
@@ -43,16 +43,19 @@ static void on_send(struct fake* f) {
 }
 
 static void step(struct fake* f) {
-    switch (next_byte() % 12) {
-        case 0: alps_core_set_client(&f->core, &token); break;
-        case 1: alps_core_clear_client(&f->core, &token); break;
+    switch (next_byte() % 13) {
+        case 0: alps_core_open_client(&f->core, &token); break;
+        case 1: alps_core_close_client(&f->core, &token); break;
         case 2: alps_core_recovery(&f->core, ALPS_ACTION_POWER_OFF, ts += 1); break;
         case 3: alps_core_recovery(&f->core, ALPS_ACTION_POWER_ON, ts += 1); break;
         case 4: alps_core_wake_timer_fired(&f->core, next_byte() & 1); break;
         case 5: alps_core_set_touchpad_enabled(&f->core, next_byte() & 1, ts += 1); break;
         case 6: alps_core_key_pressed(&f->core, ts + next_byte()); break;
         case 7: f->fail_exchanges = next_byte() % 4; f->corrupt_t4_reply = next_byte() & 1; break;
-        case 8: f->fail_addr = next_byte() & 1 ? ADDRESS_U1_SP_BTN : 0; break;
+        case 8: f->fail_addr = next_byte() & 1 ? ADDRESS_U1_SP_BTN : 0;
+                f->reply_written = next_byte() % 20; f->wrong_reply_id = (next_byte() % 8) == 0;
+                f->fail_receive = (next_byte() % 8) == 0; f->fail_begin = (next_byte() % 16) == 0; break;
+        case 10: alps_core_lid_snapshot(&f->core, next_byte() & 1); break;
         case 9: alps_core_release_input(&f->core, ts += 1); break;
         default: do_report(f); break;
     }
@@ -82,7 +85,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     f.on_send = NULL;
     alps_core_recovery(&f.core, ALPS_ACTION_STOP, ts += 1);
-    alps_core_take_client(&f.core);
+    alps_core_release_client(&f.core);
     alps_core_discard_deliveries(&f.core);
     REQUIRE(!f.contract_violation);
     REQUIRE(f.lock_depth == 0);

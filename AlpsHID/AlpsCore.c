@@ -71,6 +71,39 @@ void alps_core_init(struct alps_core* core, const struct alps_core_ops* ops) {
     core->power_state = ALPS_ACTION_INITIAL_START;
     core->t4_y_min = T4_COUNT_PER_ELECTRODE;
     core->previous_thumb = -1;
+    core->lid_state = ALPS_LID_UNKNOWN;
+}
+
+/* ---- feature report exchange ---- */
+
+/* Writes the request (and for a read fetches and validates the reply into bytes). The order matters:
+ * the reply area is cleared before it is requested, so an empty or short reply cannot be mistaken for
+ * stale data, and only the bytes the transport proved to have written are used. */
+static int alps_exchange_feature(struct alps_core* core, uint8_t id, uint8_t* bytes, size_t size, bool read) {
+    if (!core->has_interface || !bytes || !size)
+        return ALPS_E_BADARG;
+
+    int ret = core->ops.feature_begin(core->ops.ctx, size);
+    if (ret != ALPS_OK)
+        return ret;
+    uint8_t* data = core->ops.feature_data(core->ops.ctx);
+    if (!data)
+        return ALPS_E_GENERIC;
+    memcpy(data, bytes, size);
+    ret = core->ops.feature_send(core->ops.ctx, id);
+    if (ret != ALPS_OK || !read)
+        return ret;
+
+    core->ops.feature_begin_reply(core->ops.ctx, size);
+    ret = core->ops.feature_receive(core->ops.ctx, id);
+    if (ret != ALPS_OK)
+        return ret;
+    /* Some transports leave the descriptor length at capacity: coverage tells what was really written */
+    const unsigned needed = alps_reply_length(id);
+    if (needed > size || !core->ops.feature_covers(core->ops.ctx, needed) || data[0] != id)
+        return ALPS_E_IO;
+    memcpy(bytes, data, needed);
+    return ALPS_OK;
 }
 
 /* ---- register I/O ---- */
@@ -82,7 +115,7 @@ static int u1_read_write_register(struct alps_core* core, uint32_t address, uint
     uint8_t input[U1_FEATURE_REPORT_LEN];
     alps_build_u1_request(address, read_flag, write_val, input);
 
-    int ret = core->ops.exchange_feature(core->ops.ctx, U1_FEATURE_REPORT_ID, input, sizeof(input), read_flag);
+    int ret = alps_exchange_feature(core, U1_FEATURE_REPORT_ID, input, sizeof(input), read_flag);
     if (ret == ALPS_OK && read_flag)
         *read_val = input[6];
     return ret;
@@ -95,7 +128,7 @@ static int t4_read_write_register(struct alps_core* core, uint32_t address, uint
     uint8_t input[T4_FEATURE_REPORT_LEN];
     alps_build_t4_request(address, read_flag, write_val, input);
 
-    int ret = core->ops.exchange_feature(core->ops.ctx, T4_FEATURE_REPORT_ID, input, sizeof(input), read_flag);
+    int ret = alps_exchange_feature(core, T4_FEATURE_REPORT_ID, input, sizeof(input), read_flag);
     if (ret != ALPS_OK || !read_flag)
         return ret;
 
@@ -657,7 +690,7 @@ static bool drop_touchpad_report_locked(struct alps_core* core, uint64_t timesta
 }
 
 void alps_core_handle_report(struct alps_core* core, uint64_t timestamp, uint32_t report_id,
-                             const uint8_t* data, size_t len, bool lid_closed) {
+                             const uint8_t* data, size_t len) {
     if (!alps_core_is_ready(core) || !data)
         return;
 
@@ -665,6 +698,7 @@ void alps_core_handle_report(struct alps_core* core, uint64_t timestamp, uint32_
     const enum alps_report_kind kind = alps_classify_input(core->dev_type == ALPS_DEV_T4, report_id, &size);
     if (kind == ALPS_REPORT_NONE || len < size)
         return;
+    const bool lid_closed = alps_core_lid_closed(core);
 
     /* The report length is device-controlled: only the bytes this report kind needs are copied */
     union {
@@ -697,9 +731,32 @@ void alps_core_handle_report(struct alps_core* core, uint64_t timestamp, uint32_
     unlock_and_deliver(core);
 }
 
+/* ---- lid state ---- */
+
+void alps_core_lid_notification(struct alps_core* core, bool closed) {
+    __atomic_store_n(&core->lid_state, closed ? ALPS_LID_CLOSED : ALPS_LID_OPEN, __ATOMIC_RELEASE);
+}
+
+void alps_core_lid_snapshot(struct alps_core* core, bool closed) {
+    unsigned unknown = ALPS_LID_UNKNOWN;
+    /* A notification during registration takes precedence over this snapshot. */
+    __atomic_compare_exchange_n(&core->lid_state, &unknown, closed ? ALPS_LID_CLOSED : ALPS_LID_OPEN, false,
+                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+bool alps_core_lid_closed(const struct alps_core* core) {
+    const unsigned state = __atomic_load_n(&core->lid_state, __ATOMIC_ACQUIRE);
+    if (state == ALPS_LID_UNKNOWN)
+        return core->ops.lid_query ? core->ops.lid_query(core->ops.ctx) : false;
+    return state != ALPS_LID_OPEN;
+}
+
 /* ---- client and keyboard interaction ---- */
 
-void* alps_core_set_client(struct alps_core* core, void* client) {
+void alps_core_open_client(struct alps_core* core, void* client) {
+    if (!client)
+        return;
+    core->ops.client_retain(core->ops.ctx, client);
     alps_lock(core);
     /* A second open must not leak the first retain */
     void* previous = core->client;
@@ -707,10 +764,11 @@ void* alps_core_set_client(struct alps_core* core, void* client) {
         core->sent_buttons = 0;
     core->client = client;
     alps_unlock(core);
-    return previous;
+    if (previous)
+        core->ops.client_release(core->ops.ctx, previous);
 }
 
-void* alps_core_clear_client(struct alps_core* core, void* client) {
+bool alps_core_close_client(struct alps_core* core, void* client) {
     alps_lock(core);
     void* previous = NULL;
     if (client && core->client == client) {
@@ -718,15 +776,19 @@ void* alps_core_clear_client(struct alps_core* core, void* client) {
         core->client = NULL;
     }
     alps_unlock(core);
-    return previous;
+    if (!previous)
+        return false;
+    core->ops.client_release(core->ops.ctx, previous);
+    return true;
 }
 
-void* alps_core_take_client(struct alps_core* core) {
+void alps_core_release_client(struct alps_core* core) {
     alps_lock(core);
     void* previous = core->client;
     core->client = NULL;
     alps_unlock(core);
-    return previous;
+    if (previous)
+        core->ops.client_release(core->ops.ctx, previous);
 }
 
 void* alps_core_client(const struct alps_core* core) {

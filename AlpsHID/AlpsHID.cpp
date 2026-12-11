@@ -97,8 +97,61 @@ void AlpsHIDEventDriver::opSendPointer(void* ctx, void* client, const struct alp
     driver->IOHIDEventService::messageClient(kIOMessageVoodooTrackpointRelativePointer, static_cast<IOService*>(client), &message, sizeof(message));
 }
 
-int AlpsHIDEventDriver::opExchangeFeature(void* ctx, uint8_t id, uint8_t* bytes, size_t size, bool read) {
-    return static_cast<AlpsHIDEventDriver*>(ctx)->exchangeFeature(id, bytes, size, read);
+// The buffer is sized by the first request. setLength() beyond the capacity is invalid, so
+// replace it if a larger report ever comes along (T4 and U1 use different lengths).
+int AlpsHIDEventDriver::opFeatureBegin(void* ctx, size_t size) {
+    auto* driver = static_cast<AlpsHIDEventDriver*>(ctx);
+    if (!driver->hid_interface)
+        return kIOReturnBadArgument;
+    if (driver->feature_buffer && driver->feature_buffer->getCapacity() < size)
+        OSSafeReleaseNULL(driver->feature_buffer);
+    if (!driver->feature_buffer) {
+        driver->feature_buffer = new AlpsFeatureBuffer;
+        if (!driver->feature_buffer || !driver->feature_buffer->initWithPhysicalMask(kernel_task, kIODirectionInOut, size, 1, 0)) {
+            OSSafeReleaseNULL(driver->feature_buffer);
+            return kIOReturnNoMemory;
+        }
+    }
+    driver->feature_buffer->setLength(size);
+    return kIOReturnSuccess;
+}
+
+uint8_t* AlpsHIDEventDriver::opFeatureData(void* ctx) {
+    auto* driver = static_cast<AlpsHIDEventDriver*>(ctx);
+    return driver->feature_buffer ? static_cast<uint8_t*>(driver->feature_buffer->getBytesNoCopy()) : nullptr;
+}
+
+int AlpsHIDEventDriver::opFeatureSend(void* ctx, uint8_t id) {
+    auto* driver = static_cast<AlpsHIDEventDriver*>(ctx);
+    if (!driver->hid_interface || !driver->feature_buffer)
+        return kIOReturnBadArgument;
+    return driver->hid_interface->setReport(driver->feature_buffer, kIOHIDReportTypeFeature, id);
+}
+
+void AlpsHIDEventDriver::opFeatureBeginReply(void* ctx, size_t size) {
+    auto* driver = static_cast<AlpsHIDEventDriver*>(ctx);
+    if (!driver->feature_buffer)
+        return;
+    driver->feature_buffer->setLength(size);
+    bzero(driver->feature_buffer->getBytesNoCopy(), size);
+    driver->feature_buffer->beginReply();
+}
+
+int AlpsHIDEventDriver::opFeatureReceive(void* ctx, uint8_t id) {
+    auto* driver = static_cast<AlpsHIDEventDriver*>(ctx);
+    if (!driver->hid_interface || !driver->feature_buffer)
+        return kIOReturnBadArgument;
+    return driver->hid_interface->getReport(driver->feature_buffer, kIOHIDReportTypeFeature, id);
+}
+
+bool AlpsHIDEventDriver::opFeatureCovers(void* ctx, unsigned length) {
+    auto* driver = static_cast<AlpsHIDEventDriver*>(ctx);
+    return driver->feature_buffer && driver->feature_buffer->covers(length);
+}
+
+bool AlpsHIDEventDriver::opLidQuery(void* ctx) {
+    auto* root = static_cast<AlpsHIDEventDriver*>(ctx)->getPMRootDomain();
+    return root && root->getProperty("AppleClamshellState") == kOSBooleanTrue;
 }
 
 void AlpsHIDEventDriver::opSleep(void*, uint32_t ms) {
@@ -153,7 +206,13 @@ bool AlpsHIDEventDriver::init(OSDictionary* properties) {
     ops.client_release = opClientRelease;
     ops.send_touch = opSendTouch;
     ops.send_pointer = opSendPointer;
-    ops.exchange_feature = opExchangeFeature;
+    ops.feature_begin = opFeatureBegin;
+    ops.feature_data = opFeatureData;
+    ops.feature_send = opFeatureSend;
+    ops.feature_begin_reply = opFeatureBeginReply;
+    ops.feature_receive = opFeatureReceive;
+    ops.feature_covers = opFeatureCovers;
+    ops.lid_query = opLidQuery;
     ops.sleep_ms = opSleep;
     ops.schedule_wake = opScheduleWake;
     ops.cancel_wake = opCancelWake;
@@ -167,8 +226,7 @@ bool AlpsHIDEventDriver::init(OSDictionary* properties) {
 IOReturn AlpsHIDEventDriver::lidChanged(void* target, void*, UInt32 type, IOService*, void* argument, vm_size_t) {
     if (type == kIOPMMessageClamshellStateChange) {
         auto* driver = static_cast<AlpsHIDEventDriver*>(target);
-        unsigned closed = (reinterpret_cast<uintptr_t>(argument) & kClamshellStateBit) != 0;
-        __atomic_store_n(&driver->lid_state, closed, __ATOMIC_RELEASE);
+        alps_core_lid_notification(&driver->core, (reinterpret_cast<uintptr_t>(argument) & kClamshellStateBit) != 0);
     }
     return kIOReturnSuccess;
 }
@@ -183,13 +241,7 @@ void AlpsHIDEventDriver::handleInterruptReport(AbsoluteTime timestamp, IOMemoryD
     UInt32 length = available < sizeof(data) ? (UInt32)available : (UInt32)sizeof(data);
     UInt32 copied = (UInt32)report->readBytes(0, data, length);
 
-    unsigned closed = __atomic_load_n(&lid_state, __ATOMIC_ACQUIRE);
-    if (closed == 2) {
-        auto* root = getPMRootDomain();
-        closed = root && root->getProperty("AppleClamshellState") == kOSBooleanTrue;
-    }
-
-    alps_core_handle_report(&core, timestamp, report_id, data, copied, closed != 0);
+    alps_core_handle_report(&core, timestamp, report_id, data, copied);
 }
 
 bool AlpsHIDEventDriver::start(IOService* provider) {
@@ -231,12 +283,8 @@ bool AlpsHIDEventDriver::handleStart(IOService* provider) {
     auto* root = getPMRootDomain();
     if (root) {
         lid_notifier = root->registerInterest(gIOGeneralInterest, lidChanged, this);
-        if (lid_notifier) {
-            unsigned unknown = 2;
-            unsigned closed = root->getProperty("AppleClamshellState") == kOSBooleanTrue;
-            // A notification during registration takes precedence over this snapshot.
-            __atomic_compare_exchange_n(&lid_state, &unknown, closed, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-        }
+        if (lid_notifier)
+            alps_core_lid_snapshot(&core, root->getProperty("AppleClamshellState") == kOSBooleanTrue);
     }
     recovery_loop = IOWorkLoop::workLoop();
     if (!recovery_loop)
@@ -313,9 +361,7 @@ void AlpsHIDEventDriver::handleStop(IOService* provider) {
         lid_notifier = nullptr;
     }
     updateRecovery(ALPS_ACTION_STOP);
-
-    OSObject* previous = static_cast<IOService*>(alps_core_take_client(&core));
-    OSSafeReleaseNULL(previous);
+    alps_core_release_client(&core);
 
     PMstop();
     super::handleStop(provider);
@@ -375,8 +421,7 @@ void AlpsHIDEventDriver::free() {
         recovery_loop->removeEventSource(wake_timer);
     OSSafeReleaseNULL(wake_timer);
     OSSafeReleaseNULL(recovery_loop);
-    OSObject* previous = static_cast<IOService*>(alps_core_take_client(&core));
-    OSSafeReleaseNULL(previous);
+    alps_core_release_client(&core);
     if (input_lock) {
         IOLockFree(input_lock);
         input_lock = nullptr;
@@ -390,50 +435,9 @@ bool AlpsHIDEventDriver::didTerminate(IOService* provider, IOOptionBits options,
     return super::didTerminate(provider, options, defer);
 }
 
-// Only the recovery work loop calls register I/O. getReport/setReport are
-// synchronous and the descriptor belongs to this device for its lifetime.
-IOReturn AlpsHIDEventDriver::exchangeFeature(UInt8 id, UInt8* bytes, size_t size, bool read) {
-    if (!hid_interface || !bytes || !size)
-        return kIOReturnBadArgument;
-    // The buffer is sized by the first request. setLength() beyond the capacity is invalid, so
-    // replace it if a larger report ever comes along (T4 and U1 use different lengths).
-    if (feature_buffer && feature_buffer->getCapacity() < size)
-        OSSafeReleaseNULL(feature_buffer);
-    if (!feature_buffer) {
-        feature_buffer = new AlpsFeatureBuffer;
-        if (!feature_buffer || !feature_buffer->initWithPhysicalMask(kernel_task, kIODirectionInOut, size, 1, 0)) {
-            OSSafeReleaseNULL(feature_buffer);
-            return kIOReturnNoMemory;
-        }
-    }
-
-    feature_buffer->setLength(size);
-    auto* data = static_cast<UInt8*>(feature_buffer->getBytesNoCopy());
-    memcpy(data, bytes, size);
-    auto ret = hid_interface->setReport(feature_buffer, kIOHIDReportTypeFeature, id);
-    if (ret != kIOReturnSuccess || !read)
-        return ret;
-
-    feature_buffer->setLength(size);
-    bzero(data, size);
-    feature_buffer->beginReply();
-    ret = hid_interface->getReport(feature_buffer, kIOHIDReportTypeFeature, id);
-    if (ret != kIOReturnSuccess)
-        return ret;
-    // Some transports leave the descriptor length at capacity. Clearing the
-    // request first also catches empty replies and avoids reusing stale data.
-    unsigned needed = alps_reply_length(id);
-    if (needed > size || !feature_buffer->covers(needed) || data[0] != id)
-        return kIOReturnIOError;
-    memcpy(bytes, data, needed);
-    return kIOReturnSuccess;
-}
-
 bool AlpsHIDEventDriver::handleOpen(IOService *forClient, IOOptionBits options, void *arg) {
     if (forClient && forClient->getProperty(VOODOO_INPUT_IDENTIFIER)) {
-        forClient->retain();
-        OSObject* previous = static_cast<IOService*>(alps_core_set_client(&core, forClient));
-        OSSafeReleaseNULL(previous);
+        alps_core_open_client(&core, forClient);
         return true;
     }
 
@@ -443,9 +447,7 @@ bool AlpsHIDEventDriver::handleOpen(IOService *forClient, IOOptionBits options, 
 void AlpsHIDEventDriver::handleClose(IOService *forClient, IOOptionBits options) {
     // Any client can close: only drop the VoodooInput reference when it is VoodooInput that closes,
     // otherwise the pointer used by the report handlers would dangle.
-    if (forClient && forClient == alps_core_client(&core)) {
-        OSObject* previous = static_cast<IOService*>(alps_core_clear_client(&core, forClient));
-        OSSafeReleaseNULL(previous);
+    if (forClient && alps_core_close_client(&core, forClient)) {
         // VoodooInput was never registered with IOHIDEventService::handleOpen()
         return;
     }

@@ -14,7 +14,7 @@ The driver logic is plain C with no IOKit dependency; `AlpsHID/AlpsHID.cpp` is o
 make -C Tests test
 ```
 
-Runs under AddressSanitizer and UBSan. `AlpsProtocolTests.c` covers the protocol layer, `AlpsCoreTests.c` the driver core: T4/U1 setup, retry and wake back-off, power transitions and stop, touch and thumb decoding, typing suppression, lid and touchpad switches, trackstick, re-entrant delivery, a client closing during delivery, and a 400,000-step randomized run. Where logic moved out of the kext, the original implementation (AlpsHID 36d1fce) is kept in the test as a reference and compared exhaustively or with a fixed pseudo-random sequence: checksum, T4 contact decoding and Y inversion, request packets, T4 reply checks, geometry and button decoding.
+Runs under AddressSanitizer and UBSan. `AlpsProtocolTests.c` covers the protocol layer, `AlpsCoreTests.c` the driver core: T4/U1 setup, the feature report exchange (coverage, short replies, wrong IDs, failing buffers), lid state and notification/snapshot ordering, VoodooInput client ownership (retain/release balance), retry and wake back-off, power transitions and stop, touch and thumb decoding, typing suppression, lid and touchpad switches, trackstick, re-entrant delivery, a client closing during delivery, and a 400,000-step randomized run. Where logic moved out of the kext, the original implementation (AlpsHID 36d1fce) is kept in the test as a reference and compared exhaustively or with a fixed pseudo-random sequence: checksum, T4 contact decoding and Y inversion, request packets, T4 reply checks, geometry and button decoding.
 
 ## Fuzzing
 

@@ -43,12 +43,13 @@ static void t4_empty(struct t4_input_report* r) {
 
 static void send_t4(struct fake* f, uint64_t ts, const struct t4_input_report* r, bool lid) {
     memcpy(scratch, r, sizeof(*r));
-    alps_core_handle_report(&f->core, ts, T4_INPUT_REPORT_ID, scratch, sizeof(*r), lid);
+    alps_core_lid_notification(&f->core, lid);
+    alps_core_handle_report(&f->core, ts, T4_INPUT_REPORT_ID, scratch, sizeof(*r));
 }
 
 static void send_u1(struct fake* f, uint64_t ts, const struct u1_input_report* r) {
     memcpy(scratch, r, sizeof(*r));
-    alps_core_handle_report(&f->core, ts, r->reportID, scratch, sizeof(*r), false);
+    alps_core_handle_report(&f->core, ts, r->reportID, scratch, sizeof(*r));
 }
 
 static void send_stick(struct fake* f, uint64_t ts, uint8_t buttons, int16_t x, int16_t y) {
@@ -59,7 +60,7 @@ static void send_stick(struct fake* f, uint64_t ts, uint8_t buttons, int16_t x, 
     s.x = x;
     s.y = y;
     memcpy(scratch, &s, sizeof(s));
-    alps_core_handle_report(&f->core, ts, s.reportID, scratch, offsetof(struct u1_sp_input_report, z), false);
+    alps_core_handle_report(&f->core, ts, s.reportID, scratch, offsetof(struct u1_sp_input_report, z));
 }
 
 static void start_t4(struct fake* f, uint32_t product) {
@@ -224,7 +225,7 @@ static void test_retry_and_wake_backoff(void) {
 static void test_power_and_stop(void) {
     struct fake f;
     start_t4(&f, HID_PRODUCT_ID_T4_USB);
-    CHECK(alps_core_set_client(&f.core, &token_a) == NULL);
+    alps_core_open_client(&f.core, &token_a);
 
     /* POWER_ON while on does nothing */
     alps_core_recovery(&f.core, ALPS_ACTION_POWER_ON, 2);
@@ -262,7 +263,7 @@ static void test_power_and_stop(void) {
     alps_core_wake_timer_fired(&f.core, false);
     CHECK_EQ(f.closes, 1);
     CHECK(!alps_core_is_ready(&f.core));
-    CHECK(alps_core_take_client(&f.core) == &token_a);
+    alps_core_release_client(&f.core);
     CHECK(fake_balanced(&f));
 
     /* stop during a failed start also closes the interface once */
@@ -277,7 +278,7 @@ static void test_power_and_stop(void) {
 static void test_t4_touch(void) {
     struct fake f;
     start_t4(&f, HID_PRODUCT_ID_T4_USB);
-    alps_core_set_client(&f.core, &token_a);
+    alps_core_open_client(&f.core, &token_a);
 
     struct t4_input_report r;
     t4_empty(&r);
@@ -340,19 +341,19 @@ static void test_t4_touch(void) {
 
     /* truncated and unknown reports change nothing */
     const unsigned before = f.touch_count;
-    alps_core_handle_report(&f.core, 2000, T4_INPUT_REPORT_ID, scratch, sizeof(r) - 1, false);
-    alps_core_handle_report(&f.core, 2000, 0x42, scratch, sizeof(r), false);
-    alps_core_handle_report(&f.core, 2000, T4_INPUT_REPORT_ID, NULL, sizeof(r), false);
+    alps_core_handle_report(&f.core, 2000, T4_INPUT_REPORT_ID, scratch, sizeof(r) - 1);
+    alps_core_handle_report(&f.core, 2000, 0x42, scratch, sizeof(r));
+    alps_core_handle_report(&f.core, 2000, T4_INPUT_REPORT_ID, NULL, sizeof(r));
     CHECK_EQ(f.touch_count, before);
 
-    alps_core_take_client(&f.core);
+    alps_core_release_client(&f.core);
     CHECK(fake_balanced(&f));
 }
 
 static void test_typing_suppression(void) {
     struct fake f;
     start_t4(&f, HID_PRODUCT_ID_T4_USB);
-    alps_core_set_client(&f.core, &token_a);
+    alps_core_open_client(&f.core, &token_a);
     struct t4_input_report r;
     t4_empty(&r);
     t4_contact(&r, 0, 0x10, 1000, 1000);
@@ -366,14 +367,14 @@ static void test_typing_suppression(void) {
     CHECK(f.touches[2].contacts[0].active);
     send_t4(&f, 800, &r, false);                     /* a timestamp before the key press is not suppressed */
     CHECK(f.touches[3].contacts[0].active);
-    alps_core_take_client(&f.core);
+    alps_core_release_client(&f.core);
     CHECK(fake_balanced(&f));
 }
 
 static void test_lid_and_touchpad_switch(void) {
     struct fake f;
     start_t4(&f, HID_PRODUCT_ID_T4_USB);
-    alps_core_set_client(&f.core, &token_a);
+    alps_core_open_client(&f.core, &token_a);
     struct t4_input_report r;
     t4_empty(&r);
     t4_contact(&r, 0, 0x10, 1000, 1000);
@@ -410,14 +411,14 @@ static void test_lid_and_touchpad_switch(void) {
     CHECK_EQ(f.touch_count, 7);
     CHECK(f.touches[6].contacts[0].active);
 
-    alps_core_take_client(&f.core);
+    alps_core_release_client(&f.core);
     CHECK(fake_balanced(&f));
 }
 
 static void test_u1_input_and_stick(void) {
     struct fake f;
     start_u1(&f);
-    alps_core_set_client(&f.core, &token_a);
+    alps_core_open_client(&f.core, &token_a);
 
     struct u1_input_report r;
     memset(&r, 0, sizeof(r));
@@ -453,23 +454,23 @@ static void test_u1_input_and_stick(void) {
     /* power off releases the pad and stick buttons */
     alps_core_recovery(&f.core, ALPS_ACTION_POWER_OFF, 20);
     CHECK_EQ(f.pointers[f.pointer_count - 1].buttons, 0);
-    alps_core_take_client(&f.core);
+    alps_core_release_client(&f.core);
     CHECK(fake_balanced(&f));
 
     /* a device without a trackstick ignores its reports */
     fake_setup(&f, ALPS_DEV_U1, HID_PRODUCT_ID_U1);
     fake_set_reg(&f, ADDRESS_U1_DEVICE_TYP, 0);
     alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
-    alps_core_set_client(&f.core, &token_a);
+    alps_core_open_client(&f.core, &token_a);
     send_stick(&f, 1, 0x01, 80, 80);
     CHECK_EQ(f.pointer_count, 0);
-    alps_core_take_client(&f.core);
+    alps_core_release_client(&f.core);
 
     /* multi-button pad: bit 0 is a pad button, no click */
     fake_setup(&f, ALPS_DEV_U1, HID_PRODUCT_ID_U1);
     fake_set_reg(&f, ADDRESS_U1_PAD_BTN, 0x22);
     alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
-    alps_core_set_client(&f.core, &token_a);
+    alps_core_open_client(&f.core, &token_a);
     memset(&r, 0, sizeof(r));
     r.reportID = U1_ABSOLUTE_REPORT_ID_SECD;
     r.buttons = 1;
@@ -477,7 +478,7 @@ static void test_u1_input_and_stick(void) {
     send_u1(&f, 1, &r);
     CHECK(!f.touches[0].contacts[0].button_down);
     CHECK_EQ(f.pointers[0].buttons, 1);
-    alps_core_take_client(&f.core);
+    alps_core_release_client(&f.core);
     CHECK(fake_balanced(&f));
 }
 
@@ -496,7 +497,7 @@ static void reenter(struct fake* f) {
 static void test_reentrant_delivery(void) {
     struct fake f;
     start_t4(&f, HID_PRODUCT_ID_T4_USB);
-    alps_core_set_client(&f.core, &token_a);
+    alps_core_open_client(&f.core, &token_a);
     t4_empty(&reenter_report);
     t4_contact(&reenter_report, 0, 0x10, 700, 700);
 
@@ -511,7 +512,7 @@ static void test_reentrant_delivery(void) {
     CHECK_EQ(f.touches[0].timestamp, 1);
     for (unsigned i = 1; i < 7; ++i)
         CHECK_EQ(f.touches[i].timestamp, 5000 + (6 - i));     /* reports nested in order of arrival */
-    alps_core_take_client(&f.core);
+    alps_core_release_client(&f.core);
     CHECK(fake_balanced(&f));
 }
 
@@ -519,14 +520,14 @@ static struct fake* gf;
 static void drop_client(struct fake* f) {
     (void)f;
     send_t4(gf, 2, &reenter_report, false);          /* queued behind the current delivery */
-    alps_core_clear_client(&gf->core, &token_a);     /* VoodooInput closes meanwhile */
+    alps_core_close_client(&gf->core, &token_a);     /* VoodooInput closes meanwhile */
 }
 
 static void test_client_closes_during_delivery(void) {
     struct fake f;
     gf = &f;
     start_t4(&f, HID_PRODUCT_ID_T4_USB);
-    alps_core_set_client(&f.core, &token_a);
+    alps_core_open_client(&f.core, &token_a);
     t4_empty(&reenter_report);
     t4_contact(&reenter_report, 0, 0x10, 700, 700);
     f.on_send = drop_client;
@@ -537,13 +538,24 @@ static void test_client_closes_during_delivery(void) {
     CHECK(fake_balanced(&f));
 
     /* a different client opens: it starts from clean button state */
-    CHECK(alps_core_set_client(&f.core, &token_a) == NULL);
-    CHECK(alps_core_set_client(&f.core, &token_b) == &token_a);
-    CHECK(alps_core_clear_client(&f.core, &token_a) == NULL);   /* not the current client */
+    alps_core_open_client(&f.core, &token_a);
+    CHECK_EQ(f.retains - f.releases, 1);
+    alps_core_open_client(&f.core, &token_b);                     /* replaces and releases the first */
+    CHECK_EQ(f.retains - f.releases, 1);
+    CHECK(!alps_core_close_client(&f.core, &token_a));             /* not the current client */
     CHECK(alps_core_client(&f.core) == &token_b);
-    CHECK(alps_core_clear_client(&f.core, NULL) == NULL);
-    CHECK(alps_core_take_client(&f.core) == &token_b);
-    CHECK(alps_core_take_client(&f.core) == NULL);
+    CHECK(!alps_core_close_client(&f.core, NULL));
+    CHECK_EQ(f.retains - f.releases, 1);
+    alps_core_open_client(&f.core, &token_b);                     /* opening the current client again */
+    CHECK_EQ(f.retains - f.releases, 1);
+    alps_core_open_client(&f.core, NULL);
+    CHECK(alps_core_client(&f.core) == &token_b);
+    alps_core_release_client(&f.core);
+    CHECK(alps_core_client(&f.core) == NULL);
+    CHECK_EQ(f.retains - f.releases, 0);
+    alps_core_release_client(&f.core);                            /* nothing left to release */
+    CHECK_EQ(f.retains - f.releases, 0);
+    CHECK(!alps_core_close_client(&f.core, &token_b));
 
     /* no client: input is ignored and nothing is queued */
     send_t4(&f, 3, &reenter_report, false);
@@ -554,7 +566,7 @@ static void test_client_closes_during_delivery(void) {
 static void test_discard(void) {
     struct fake f;
     start_t4(&f, HID_PRODUCT_ID_T4_USB);
-    alps_core_set_client(&f.core, &token_a);
+    alps_core_open_client(&f.core, &token_a);
     t4_empty(&reenter_report);
     t4_contact(&reenter_report, 0, 0x10, 700, 700);
     /* queue snapshots by hand the way an abandoned start could leave them */
@@ -567,7 +579,198 @@ static void test_discard(void) {
     alps_core_discard_deliveries(&f.core);
     CHECK(f.core.delivery_head == NULL && f.core.delivery_tail == NULL);
     f.core.delivering = false;
-    alps_core_take_client(&f.core);
+    alps_core_release_client(&f.core);
+    CHECK(fake_balanced(&f));
+}
+
+/* ---- feature report exchange ---- */
+
+static void test_feature_exchange(void) {
+    struct fake f;
+
+    /* the sequence for a T4 init: every write is begin + send, every read adds begin_reply + receive */
+    start_t4(&f, HID_PRODUCT_ID_T4_USB);
+    CHECK(alps_core_is_ready(&f.core));
+    CHECK_EQ(f.begins, 4);
+    CHECK_EQ(f.begin_replies, 1);
+    CHECK_EQ(f.receives, 1);
+    CHECK_EQ(f.exchanges, 4);
+
+    /* the platform buffer is created once, sized by the first request (U1 requests are 8 bytes) */
+    fake_setup(&f, ALPS_DEV_U1, HID_PRODUCT_ID_U1);
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK_EQ(f.buffer_replacements, 1);
+    CHECK_EQ(f.fbuf_capacity, U1_FEATURE_REPORT_LEN);
+
+    /* writeBytes() transport that writes the whole reply */
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    f.reply_written = T4_FEATURE_REPORT_LEN;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(alps_core_is_ready(&f.core));
+
+    /* ... exactly the 15 bytes the driver needs */
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    f.reply_written = ALPS_T4_REPLY_LENGTH;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(alps_core_is_ready(&f.core));
+
+    /* ... one byte short: the unwritten byte is not mistaken for data */
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    f.reply_written = ALPS_T4_REPLY_LENGTH - 1;
+    f.fail_always = false;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(!alps_core_is_ready(&f.core));
+
+    /* U1: 8 bytes are needed */
+    fake_setup(&f, ALPS_DEV_U1, HID_PRODUCT_ID_U1);
+    f.reply_written = ALPS_U1_REPLY_LENGTH;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(alps_core_is_ready(&f.core));
+    fake_setup(&f, ALPS_DEV_U1, HID_PRODUCT_ID_U1);
+    f.reply_written = ALPS_U1_REPLY_LENGTH - 1;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(!alps_core_is_ready(&f.core));
+
+    /* direct-mapped transport that reports a descriptor length shorter than the reply needs */
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    f.reply_length = ALPS_T4_REPLY_LENGTH - 1;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(!alps_core_is_ready(&f.core));
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    f.reply_length = ALPS_T4_REPLY_LENGTH;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(alps_core_is_ready(&f.core));
+
+    /* reply for another report, a failing read, a failing buffer */
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    f.wrong_reply_id = true;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(!alps_core_is_ready(&f.core));
+    fake_setup(&f, ALPS_DEV_U1, HID_PRODUCT_ID_U1);
+    f.fail_receive = true;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(!alps_core_is_ready(&f.core));
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    f.fail_begin = true;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK(!alps_core_is_ready(&f.core));
+    CHECK_EQ(f.exchanges, 0);                        /* nothing was sent without a buffer */
+
+    /* no interface: nothing is exchanged at all */
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    f.core.has_interface = false;
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    CHECK_EQ(f.begins, 0);
+    CHECK(!alps_core_is_ready(&f.core));
+}
+
+/* ---- lid state ---- */
+
+static void test_lid_state(void) {
+    struct fake f;
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+
+    /* nothing known yet: the platform is asked every time */
+    f.lid_query_result = false;
+    CHECK(!alps_core_lid_closed(&f.core));
+    f.lid_query_result = true;
+    CHECK(alps_core_lid_closed(&f.core));
+    CHECK_EQ(f.lid_queries, 2);
+
+    /* the snapshot only fills in an unknown state, after which nobody is asked */
+    alps_core_lid_snapshot(&f.core, false);
+    CHECK(!alps_core_lid_closed(&f.core));
+    CHECK_EQ(f.lid_queries, 2);
+    alps_core_lid_snapshot(&f.core, true);                /* already known: ignored */
+    CHECK(!alps_core_lid_closed(&f.core));
+
+    /* a notification always wins */
+    alps_core_lid_notification(&f.core, true);
+    CHECK(alps_core_lid_closed(&f.core));
+    alps_core_lid_notification(&f.core, false);
+    CHECK(!alps_core_lid_closed(&f.core));
+
+    /* a notification delivered during registration is not overwritten by the older snapshot */
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    alps_core_lid_notification(&f.core, true);
+    alps_core_lid_snapshot(&f.core, false);
+    CHECK(alps_core_lid_closed(&f.core));
+    CHECK_EQ(f.lid_queries, 0);
+
+    /* without a query callback an unknown lid counts as open */
+    fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
+    f.core.ops.lid_query = NULL;
+    CHECK(!alps_core_lid_closed(&f.core));
+
+    /* input follows the state: a snapshot that says closed releases the contacts once */
+    start_t4(&f, HID_PRODUCT_ID_T4_USB);
+    alps_core_open_client(&f.core, &token_a);
+    alps_core_lid_snapshot(&f.core, true);
+    struct t4_input_report r;
+    t4_empty(&r);
+    t4_contact(&r, 0, 0x10, 1000, 1000);
+    memcpy(scratch, &r, sizeof(r));
+    alps_core_handle_report(&f.core, 1, T4_INPUT_REPORT_ID, scratch, sizeof(r));
+    alps_core_handle_report(&f.core, 2, T4_INPUT_REPORT_ID, scratch, sizeof(r));
+    CHECK_EQ(f.touch_count, 1);
+    CHECK(!f.touches[0].contacts[0].active);
+    alps_core_lid_notification(&f.core, false);
+    alps_core_handle_report(&f.core, 3, T4_INPUT_REPORT_ID, scratch, sizeof(r));
+    CHECK_EQ(f.touch_count, 2);
+    CHECK(f.touches[1].contacts[0].active);
+    alps_core_release_client(&f.core);
+    CHECK(fake_balanced(&f));
+}
+
+/* ---- client ownership ---- */
+
+static void test_client_ownership(void) {
+    struct fake f;
+    start_t4(&f, HID_PRODUCT_ID_T4_USB);
+
+    alps_core_open_client(&f.core, &token_a);
+    CHECK(alps_core_client(&f.core) == &token_a);
+    CHECK_EQ(f.retains, 1);
+    CHECK_EQ(f.releases, 0);
+
+    /* the retain happens before the client becomes current, the old one is released after */
+    alps_core_open_client(&f.core, &token_a);
+    CHECK_EQ(f.retains, 2);
+    CHECK_EQ(f.releases, 1);
+
+    /* a close from another client is not ours */
+    CHECK(!alps_core_close_client(&f.core, &token_b));
+    CHECK(alps_core_client(&f.core) == &token_a);
+    CHECK_EQ(f.releases, 1);
+
+    CHECK(alps_core_close_client(&f.core, &token_a));
+    CHECK(alps_core_client(&f.core) == NULL);
+    CHECK_EQ(f.retains, f.releases);
+
+    /* a client that left no longer gets input */
+    struct t4_input_report r;
+    t4_empty(&r);
+    t4_contact(&r, 0, 0x10, 1000, 1000);
+    send_t4(&f, 1, &r, false);
+    CHECK_EQ(f.touch_count, 0);
+
+    /* a new client starts without remembered pointer buttons: the first report resends them */
+    struct u1_input_report u;
+    fake_setup(&f, ALPS_DEV_U1, HID_PRODUCT_ID_U1);
+    alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
+    alps_core_open_client(&f.core, &token_a);
+    memset(&u, 0, sizeof(u));
+    u.reportID = U1_ABSOLUTE_REPORT_ID;
+    u.buttons = 2;
+    u.contact[0] = (struct u1_contact_data){ 1, 0, 2, 0, 0x10 };
+    send_u1(&f, 1, &u);
+    CHECK_EQ(f.pointer_count, 1);
+    send_u1(&f, 2, &u);
+    CHECK_EQ(f.pointer_count, 1);
+    alps_core_open_client(&f.core, &token_b);
+    send_u1(&f, 3, &u);
+    CHECK_EQ(f.pointer_count, 2);
+    alps_core_release_client(&f.core);
     CHECK(fake_balanced(&f));
 }
 
@@ -588,7 +791,8 @@ static void random_report(struct fake* f, uint64_t ts) {
     static const uint8_t ids[] = { T4_INPUT_REPORT_ID, U1_ABSOLUTE_REPORT_ID, U1_ABSOLUTE_REPORT_ID_SECD, U1_SP_ABSOLUTE_REPORT_ID, 0x55 };
     const uint8_t id = ids[rnd() % sizeof(ids)];
     buf[0] = id;
-    alps_core_handle_report(&f->core, ts, id, buf, rnd() % (sizeof(buf) + 1), (rnd() % 8) == 0);
+    alps_core_lid_notification(&f->core, (rnd() % 8) == 0);
+    alps_core_handle_report(&f->core, ts, id, buf, rnd() % (sizeof(buf) + 1));
 }
 
 static struct fake* rf;
@@ -598,8 +802,8 @@ static void random_on_send(struct fake* f) {
     switch (rnd() % 8) {
         case 0: random_report(rf, rts++); break;
         case 1: random_report(rf, rts++); random_report(rf, rts++); break;
-        case 2: alps_core_clear_client(&rf->core, &token_a); break;
-        case 3: alps_core_set_client(&rf->core, &token_a); break;
+        case 2: alps_core_close_client(&rf->core, &token_a); break;
+        case 3: alps_core_open_client(&rf->core, &token_a); break;
         case 4: alps_core_set_touchpad_enabled(&rf->core, rnd() & 1, rts++); break;
         default: break;
     }
@@ -621,8 +825,8 @@ static void test_random_model(void) {
         alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, rts++);
         for (int step = 0; step < 100000; ++step) {
             switch (rnd() % 12) {
-                case 0: alps_core_set_client(&f.core, &token_a); break;
-                case 1: alps_core_clear_client(&f.core, &token_a); break;
+                case 0: alps_core_open_client(&f.core, &token_a); break;
+                case 1: alps_core_close_client(&f.core, &token_a); break;
                 case 2: alps_core_recovery(&f.core, ALPS_ACTION_POWER_OFF, rts++); break;
                 case 3: alps_core_recovery(&f.core, ALPS_ACTION_POWER_ON, rts++); break;
                 case 4: alps_core_wake_timer_fired(&f.core, (rnd() % 16) == 0); break;
@@ -636,7 +840,7 @@ static void test_random_model(void) {
         }
         f.on_send = NULL;
         alps_core_recovery(&f.core, ALPS_ACTION_STOP, rts++);
-        alps_core_take_client(&f.core);
+        alps_core_release_client(&f.core);
         alps_core_discard_deliveries(&f.core);
         CHECK(f.core.delivery_head == NULL);
         CHECK(!f.contract_violation);
@@ -660,6 +864,9 @@ int main(void) {
     test_reentrant_delivery();
     test_client_closes_during_delivery();
     test_discard();
+    test_feature_exchange();
+    test_lid_state();
+    test_client_ownership();
     test_random_model();
     if (failures) {
         fprintf(stderr, "%d of %d checks failed\n", failures, checks);

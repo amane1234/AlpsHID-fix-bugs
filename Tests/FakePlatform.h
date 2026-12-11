@@ -29,8 +29,24 @@ struct fake {
     int fail_exchanges;          /* fail this many upcoming exchanges */
     bool fail_always;
     bool corrupt_t4_reply;
+    bool fail_begin;             /* feature_begin fails (no memory) */
+    bool fail_receive;           /* reading a reply fails */
+    bool wrong_reply_id;         /* replies carry the wrong report ID */
+    unsigned reply_written;      /* 0: direct-mapped transport; n: only n reply bytes written, tracked */
+    unsigned reply_length;       /* when set, the descriptor length after a reply */
+    bool lid_query_result;
+    unsigned lid_queries;
+    unsigned begins, begin_replies, receives, buffer_replacements;
     uint32_t fail_addr;          /* U1 register reads/writes of this address fail */
     unsigned exchanges;
+
+    /* the platform's one feature buffer and the pending request */
+    uint8_t fbuf[64];
+    size_t fbuf_len, fbuf_capacity;
+    uint32_t cov_bits;
+    uint8_t req[64];
+    size_t req_size;
+    uint8_t req_id;
 
     /* platform recording */
     int lock_depth;
@@ -150,7 +166,31 @@ static void f_send_pointer(void* ctx, void* client, const struct alps_pointer_ev
     f_enter_send(f);
 }
 
-static int f_exchange_feature(void* ctx, uint8_t id, uint8_t* bytes, size_t size, bool read) {
+/* The simulated feature report transport: one reusable buffer like the platform's. A request is applied
+ * when it is sent (register writes, failure injection); the reply to a read is produced when it is
+ * received, written either the way direct-mapped transports do (whole buffer, coverage untracked) or
+ * the way writeBytes() transports do (only reply_written bytes, tracked in the coverage bits). */
+
+static int f_feature_begin(void* ctx, size_t size) {
+    struct fake* f = ctx;
+    ++f->begins;
+    if (f->fail_begin)
+        return ALPS_E_GENERIC;
+    if (size > sizeof(f->fbuf))
+        return ALPS_E_BADARG;
+    if (size > f->fbuf_capacity) {
+        f->fbuf_capacity = size;
+        ++f->buffer_replacements;
+    }
+    f->fbuf_len = size;
+    return ALPS_OK;
+}
+
+static uint8_t* f_feature_data(void* ctx) {
+    return ((struct fake*)ctx)->fbuf;
+}
+
+static int f_feature_send(void* ctx, uint8_t id) {
     struct fake* f = ctx;
     ++f->exchanges;
     if (f->lock_depth != 0)
@@ -161,6 +201,11 @@ static int f_exchange_feature(void* ctx, uint8_t id, uint8_t* bytes, size_t size
         --f->fail_exchanges;
         return ALPS_E_IO;
     }
+    uint8_t* bytes = f->fbuf;
+    const size_t size = f->fbuf_len;
+    f->req_id = id;
+    f->req_size = size;
+    memcpy(f->req, bytes, size);
     if (id == U1_FEATURE_REPORT_ID) {
         if (size < U1_FEATURE_REPORT_LEN)
             return ALPS_E_BADARG;
@@ -171,8 +216,6 @@ static int f_exchange_feature(void* ctx, uint8_t id, uint8_t* bytes, size_t size
             fake_set_reg(f, address, bytes[6]);
             if (f->write_count < FAKE_REGS * 4)
                 f->write_log[f->write_count++] = address;
-        } else if (read) {
-            bytes[6] = fake_get_reg(f, address);
         }
         return ALPS_OK;
     }
@@ -184,21 +227,71 @@ static int f_exchange_feature(void* ctx, uint8_t id, uint8_t* bytes, size_t size
             fake_set_reg(f, address, bytes[8]);
             if (f->write_count < FAKE_REGS * 4)
                 f->write_log[f->write_count++] = address;
-        } else if (read) {
-            memset(bytes, 0, size);
-            bytes[0] = T4_FEATURE_REPORT_ID;
-            alps_put_le32(address, bytes + 6);
-            bytes[10] = 1;
-            bytes[12] = fake_get_reg(f, address);
-            uint16_t sum = alps_t4_checksum(bytes + 6, 7);
-            if (f->corrupt_t4_reply)
-                sum ^= 1;
-            bytes[13] = (uint8_t)sum;
-            bytes[14] = (uint8_t)(sum >> 8);
         }
         return ALPS_OK;
     }
     return ALPS_E_BADARG;
+}
+
+static void f_feature_begin_reply(void* ctx, size_t size) {
+    struct fake* f = ctx;
+    ++f->begin_replies;
+    f->fbuf_len = size;
+    memset(f->fbuf, 0, size);
+    f->cov_bits = 0;
+}
+
+static int f_feature_receive(void* ctx, uint8_t id) {
+    struct fake* f = ctx;
+    ++f->receives;
+    if (f->lock_depth != 0)
+        fake_violation(f, "register I/O with lock held");
+    if (f->fail_receive)
+        return ALPS_E_IO;
+    uint8_t reply[sizeof(f->fbuf)];
+    const size_t size = f->fbuf_len;
+    memset(reply, 0, sizeof(reply));
+    if (id != f->req_id)
+        return ALPS_E_BADARG;
+    if (id == U1_FEATURE_REPORT_ID) {
+        memcpy(reply, f->req, f->req_size < size ? f->req_size : size);
+        const uint32_t address = alps_le32(f->req + 2);
+        reply[6] = fake_get_reg(f, address);
+    } else {
+        reply[0] = T4_FEATURE_REPORT_ID;
+        const uint32_t address = alps_le32(f->req + 2);
+        alps_put_le32(address, reply + 6);
+        reply[10] = 1;
+        reply[12] = fake_get_reg(f, address);
+        uint16_t sum = alps_t4_checksum(reply + 6, 7);
+        if (f->corrupt_t4_reply)
+            sum ^= 1;
+        reply[13] = (uint8_t)sum;
+        reply[14] = (uint8_t)(sum >> 8);
+    }
+    if (f->wrong_reply_id)
+        reply[0] ^= 0x40;
+    if (f->reply_written) {
+        const size_t n = f->reply_written < size ? f->reply_written : size;
+        memcpy(f->fbuf, reply, n);
+        f->cov_bits = alps_coverage_mask(0, n);
+    } else {
+        memcpy(f->fbuf, reply, size);
+    }
+    if (f->reply_length)
+        f->fbuf_len = f->reply_length;
+    return ALPS_OK;
+}
+
+static bool f_feature_covers(void* ctx, unsigned length) {
+    struct fake* f = ctx;
+    return alps_covers(f->cov_bits, f->fbuf_len, length);
+}
+
+static bool f_lid_query(void* ctx) {
+    struct fake* f = ctx;
+    ++f->lid_queries;
+    return f->lid_query_result;
 }
 
 static void f_sleep_ms(void* ctx, uint32_t ms) {
@@ -249,7 +342,13 @@ static void fake_setup(struct fake* f, enum alps_dev_type type, uint32_t product
     ops.client_release = f_client_release;
     ops.send_touch = f_send_touch;
     ops.send_pointer = f_send_pointer;
-    ops.exchange_feature = f_exchange_feature;
+    ops.feature_begin = f_feature_begin;
+    ops.feature_data = f_feature_data;
+    ops.feature_send = f_feature_send;
+    ops.feature_begin_reply = f_feature_begin_reply;
+    ops.feature_receive = f_feature_receive;
+    ops.feature_covers = f_feature_covers;
+    ops.lid_query = f_lid_query;
     ops.sleep_ms = f_sleep_ms;
     ops.schedule_wake = f_schedule_wake;
     ops.cancel_wake = f_cancel_wake;

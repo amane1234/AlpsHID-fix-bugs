@@ -74,7 +74,6 @@ private:
     struct alps_core core;
 
     IONotifier* lid_notifier = nullptr;
-    unsigned lid_state = 2; // unknown until registration and initial snapshot
     static IOReturn lidChanged(void* target, void*, UInt32 type, IOService*, void* argument, vm_size_t);
 
     // Serializes the core's input state, the delivery queue and the client pointer between the HID
@@ -91,8 +90,8 @@ private:
     VoodooInputEvent touch_message = {};
     RelativePointerEvent pointer_message = {};
 
+    // One reusable buffer for the core's feature report exchanges (AlpsCore.c decides the sequence)
     AlpsFeatureBuffer* feature_buffer = nullptr;
-    IOReturn exchangeFeature(UInt8 id, UInt8* bytes, size_t size, bool read);
 
     // Platform callbacks for the core
     static void opLock(void* ctx);
@@ -103,7 +102,13 @@ private:
     static void opClientRelease(void* ctx, void* client);
     static void opSendTouch(void* ctx, void* client, const struct alps_touch_event* event);
     static void opSendPointer(void* ctx, void* client, const struct alps_pointer_event* event);
-    static int opExchangeFeature(void* ctx, uint8_t id, uint8_t* bytes, size_t size, bool read);
+    static int opFeatureBegin(void* ctx, size_t size);
+    static uint8_t* opFeatureData(void* ctx);
+    static int opFeatureSend(void* ctx, uint8_t id);
+    static void opFeatureBeginReply(void* ctx, size_t size);
+    static int opFeatureReceive(void* ctx, uint8_t id);
+    static bool opFeatureCovers(void* ctx, unsigned length);
+    static bool opLidQuery(void* ctx);
     static void opSleep(void* ctx, uint32_t ms);
     static int opScheduleWake(void* ctx, uint32_t ms);
     static void opCancelWake(void* ctx);
