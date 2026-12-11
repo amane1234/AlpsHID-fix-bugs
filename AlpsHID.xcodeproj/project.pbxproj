@@ -10,6 +10,7 @@
 		4E1E99842711E1DA00B13FDC /* libkmod.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 4E1E99832711E1C900B13FDC /* libkmod.a */; };
 		4E1E998C2711E31500B13FDC /* AlpsHID.hpp in Headers */ = {isa = PBXBuildFile; fileRef = 4E1E998A2711E31500B13FDC /* AlpsHID.hpp */; };
 		4E1E998D2711E31500B13FDC /* AlpsHID.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4E1E998B2711E31500B13FDC /* AlpsHID.cpp */; };
+		4E1E99A02711E31500B13FDC /* AlpsCore.c in Sources */ = {isa = PBXBuildFile; fileRef = 4E1E99A12711E31500B13FDC /* AlpsCore.c */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -18,6 +19,9 @@
 		4E1E99832711E1C900B13FDC /* libkmod.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libkmod.a; path = usr/lib/libkmod.a; sourceTree = SDKROOT; };
 		4E1E998A2711E31500B13FDC /* AlpsHID.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = AlpsHID.hpp; sourceTree = "<group>"; };
 		4E1E998B2711E31500B13FDC /* AlpsHID.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = AlpsHID.cpp; sourceTree = "<group>"; };
+		4E1E99A12711E31500B13FDC /* AlpsCore.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = AlpsCore.c; sourceTree = "<group>"; };
+		4E1E99A22711E31500B13FDC /* AlpsCore.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = AlpsCore.h; sourceTree = "<group>"; };
+		4E1E99A32711E31500B13FDC /* AlpsProtocol.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = AlpsProtocol.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -52,8 +56,11 @@
 		4E1E99782711E13D00B13FDC /* AlpsHID */ = {
 			isa = PBXGroup;
 			children = (
+				4E1E99A12711E31500B13FDC /* AlpsCore.c */,
+				4E1E99A22711E31500B13FDC /* AlpsCore.h */,
 				4E1E998B2711E31500B13FDC /* AlpsHID.cpp */,
 				4E1E998A2711E31500B13FDC /* AlpsHID.hpp */,
+				4E1E99A32711E31500B13FDC /* AlpsProtocol.h */,
 				4E1E997B2711E13D00B13FDC /* Info.plist */,
 			);
 			path = AlpsHID;
@@ -145,6 +152,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				4E1E99A02711E31500B13FDC /* AlpsCore.c in Sources */,
 				4E1E998D2711E31500B13FDC /* AlpsHID.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -1,37 +1,44 @@
-# Host tests for AlpsHID/AlpsProtocol.hpp (the same code the kext runs).
+# Host tests for AlpsHID/AlpsProtocol.h (the same code the kext runs).
 #
 #   make test                 unit tests under AddressSanitizer and UBSan
 #   make fuzz                 build the libFuzzer targets
 #   make run-fuzz             run every fuzzer for FUZZ_SECONDS (default 60) on the corpus in corpus/<target>
 #
 # Needs clang with libFuzzer for the fuzz targets (Linux: clang + libclang-rt-dev, macOS: Homebrew llvm;
-# Apple's clang has no libFuzzer). The unit tests build with any C++17 compiler.
+# Apple's clang has no libFuzzer). The unit tests build with any C11 compiler.
 
-ifeq ($(origin CXX),default)
-CXX := clang++
+ifeq ($(origin CC),default)
+CC := clang
 endif
 FUZZ_SECONDS ?= 60
 SRC_DIR := ../AlpsHID
 BUILD := build
 
-CXXFLAGS := -std=c++17 -O1 -g -Wall -Wextra -Werror -I$(SRC_DIR)
+CFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -I$(SRC_DIR)
 SANITIZE := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
-HEADERS := $(SRC_DIR)/AlpsProtocol.hpp
+HEADERS := $(SRC_DIR)/AlpsProtocol.h $(SRC_DIR)/AlpsCore.h FakePlatform.h
 
-FUZZERS := fuzz_input_report fuzz_feature_reply
+FUZZERS := fuzz_input_report fuzz_feature_reply fuzz_core
 
 .PHONY: test fuzz run-fuzz clean
 
-test: $(BUILD)/unit
+test: $(BUILD)/unit $(BUILD)/core
 	./$(BUILD)/unit
+	./$(BUILD)/core
 
-$(BUILD)/unit: AlpsProtocolTests.cpp $(HEADERS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $(SANITIZE) $< -o $@
+$(BUILD)/unit: AlpsProtocolTests.c $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) $(SANITIZE) $< -o $@
+
+$(BUILD)/core: AlpsCoreTests.c $(SRC_DIR)/AlpsCore.c $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) $(SANITIZE) AlpsCoreTests.c $(SRC_DIR)/AlpsCore.c -o $@
 
 fuzz: $(addprefix $(BUILD)/,$(FUZZERS))
 
-$(BUILD)/fuzz_%: fuzz_%.cpp $(HEADERS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $(SANITIZE) -fsanitize=fuzzer $< -o $@
+$(BUILD)/fuzz_core: fuzz_core.c $(SRC_DIR)/AlpsCore.c $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) $(SANITIZE) -fsanitize=fuzzer fuzz_core.c $(SRC_DIR)/AlpsCore.c -o $@
+
+$(BUILD)/fuzz_%: fuzz_%.c $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) $(SANITIZE) -fsanitize=fuzzer $< -o $@
 
 run-fuzz: fuzz
 	@for f in $(FUZZERS); do \
