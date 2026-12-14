@@ -423,8 +423,9 @@ void alps_core_recovery(struct alps_core* core, enum alps_recovery_action action
     switch (action) {
         case ALPS_ACTION_INITIAL_START:
             if (core->power_state == ALPS_ACTION_INITIAL_START) {
-                /* Deliberately synchronous: the geometry is published to VoodooInput by set_geometry(), and
-                 * VoodooInput reads it when it matches, right after start() returns. */
+                /* set_geometry() publishes the geometry and makes the driver visible to VoodooInput, which needs
+                 * it when it starts. Synchronous so that in the normal case everything is ready when start()
+                 * returns; if this attempt fails, the background retry publishes it later. */
                 core->power_state = ALPS_ACTION_POWER_ON;
                 if (!initialise_device_with_retry(core, 0)) {
                     /* Keep trying with the wake back-off instead of leaving the touchpad dead until

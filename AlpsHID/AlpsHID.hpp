@@ -63,6 +63,8 @@ public:
     bool didTerminate(IOService* provider, IOOptionBits options, bool* defer) override;
     IOReturn setPowerState(unsigned long whichState, IOService* whatDevice) override;
 
+    // Makes the driver visible to VoodooInput. Called when the sensor geometry is known (see opSetGeometry):
+    // VoodooInput refuses to start without it and does not try again.
     IOReturn publishMultitouchInterface();
 
 protected:
@@ -72,6 +74,10 @@ protected:
 private:
     // All driver logic: device setup, power recovery, input state and the delivery queue (AlpsCore.c)
     struct alps_core core;
+
+    // Set by publishMultitouchInterface() / the end of start(); decide whether the driver has to be matched again
+    bool multitouch_published = false;
+    bool start_complete = false;
 
     IONotifier* lid_notifier = nullptr;
     static IOReturn lidChanged(void* target, void*, UInt32 type, IOService*, void* argument, vm_size_t);

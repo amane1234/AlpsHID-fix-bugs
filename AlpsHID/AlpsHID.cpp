@@ -183,6 +183,8 @@ void AlpsHIDEventDriver::opSetGeometry(void* ctx, uint32_t lx, uint32_t ly, uint
     driver->setProperty(VOODOO_INPUT_LOGICAL_MAX_Y_KEY, ly, 32);
     driver->setProperty(VOODOO_INPUT_PHYSICAL_MAX_X_KEY, px, 32);
     driver->setProperty(VOODOO_INPUT_PHYSICAL_MAX_Y_KEY, py, 32);
+    // VoodooInput needs all five properties when it starts and never retries, so it may only see this driver now
+    driver->publishMultitouchInterface();
 }
 
 void AlpsHIDEventDriver::opLog(void* ctx, const char* fmt, va_list args) {
@@ -257,6 +259,12 @@ bool AlpsHIDEventDriver::start(IOService* provider) {
 
     setProperty("VoodooI2CServices Supported", kOSBooleanTrue);
 
+    // From now on publishMultitouchInterface() has to ask for matching itself. If the geometry arrived while
+    // super::start() was still running, match again now: either order ends with the driver matched.
+    __atomic_store_n(&start_complete, true, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&multitouch_published, __ATOMIC_SEQ_CST))
+        registerService();
+
     return true;
 }
 
@@ -310,9 +318,9 @@ bool AlpsHIDEventDriver::handleStart(IOService* provider) {
     hid_interface->joinPMtree(this);
     registerPowerDriver(this, VoodooI2CIOPMPowerStates, kVoodooI2CIOPMNumberPowerStates);
 
+    // The multitouch interface is published by the first successful setup (opSetGeometry), not here: when the
+    // device does not answer yet, VoodooInput would start without geometry and fail for good.
     updateRecovery(ALPS_ACTION_INITIAL_START);
-
-    publishMultitouchInterface();
 
     return true;
 }
@@ -351,6 +359,12 @@ void AlpsHIDEventDriver::wakeTimerFired(OSObject* owner, IOTimerEventSource*) {
 IOReturn AlpsHIDEventDriver::publishMultitouchInterface() {
     setProperty("IOFBTransform", 0ull, 32);
     setProperty("VoodooInputSupported", kOSBooleanTrue);
+    __atomic_store_n(&multitouch_published, true, __ATOMIC_SEQ_CST);
+
+    // Matching is evaluated by registerService(). Before start() has finished, start() registers the driver
+    // itself; after that a property change alone would not match VoodooInput.
+    if (__atomic_load_n(&start_complete, __ATOMIC_SEQ_CST))
+        registerService();
 
     return kIOReturnSuccess;
 }
