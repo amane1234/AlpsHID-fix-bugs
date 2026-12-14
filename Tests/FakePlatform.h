@@ -8,7 +8,9 @@
 #include "AlpsCore.h"
 
 /* A shared helper header: not every includer uses every function */
+#ifdef __clang__
 #pragma clang diagnostic ignored "-Wunused-function"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>

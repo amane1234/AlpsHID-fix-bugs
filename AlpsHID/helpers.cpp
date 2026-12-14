@@ -5,17 +5,8 @@
 //  Created by Alexandre on 31/07/2017.
 //  Copyright © 2017 Alexandre Daoud. All rights reserved.
 //
+//  Everything that used to live here (abs(), getMatchedName(), setOSDictionaryNumber()) was unused by this
+//  driver; abs(SInt16) in particular silently replaced the standard abs() for 16-bit arguments. The file stays
+//  so the Xcode project does not have to change.
 
 #include "helpers.hpp"
-
-const char* getMatchedName(IOService* provider) {
-    OSData *data;
-    data = OSDynamicCast(OSData, provider->getProperty("name"));
-    return (data ? (const char *)(data->getBytesNoCopy()) : "(null)");
-}
-
-UInt16 abs(SInt16 x) {
-    if (x < 0)
-        return x * -1;
-    return x;
-}

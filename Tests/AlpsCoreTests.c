@@ -214,12 +214,13 @@ static void test_retry_and_wake_backoff(void) {
     alps_core_wake_timer_fired(&f.core, false);
     CHECK_EQ(f.exchanges, ex);
 
-    /* a scheduling failure is only logged */
+    /* a scheduling failure is tried once more, then only logged */
     fake_setup(&f, ALPS_DEV_T4, HID_PRODUCT_ID_T4_USB);
     f.fail_always = true;
     f.schedule_result = ALPS_E_GENERIC;
     alps_core_recovery(&f.core, ALPS_ACTION_INITIAL_START, 1);
-    CHECK_EQ(f.schedules, 1);
+    CHECK_EQ(f.schedules, 2);
+    CHECK_EQ(f.sched_log[0], f.sched_log[1]);
 }
 
 static void test_power_and_stop(void) {

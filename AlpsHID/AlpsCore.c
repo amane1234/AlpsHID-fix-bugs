@@ -100,6 +100,10 @@ static int alps_exchange_feature(struct alps_core* core, uint8_t id, uint8_t* by
         return ret;
     /* Some transports leave the descriptor length at capacity: coverage tells what was really written */
     const unsigned needed = alps_reply_length(id);
+    /* Fetch the bytes again: the platform may have replaced its buffer while preparing the reply */
+    data = core->ops.feature_data(core->ops.ctx);
+    if (!data)
+        return ALPS_E_GENERIC;
     if (needed > size || !core->ops.feature_covers(core->ops.ctx, needed) || data[0] != id)
         return ALPS_E_IO;
     memcpy(bytes, data, needed);
@@ -142,7 +146,6 @@ static int t4_read_write_register(struct alps_core* core, uint32_t address, uint
 /* ---- device setup ---- */
 
 struct alps_dev {
-    uint8_t max_fingers;
     uint8_t has_sp;
     uint8_t sp_btn_info;
     uint32_t x_active_len_mm;
@@ -214,8 +217,6 @@ static bool t4_device_init(struct alps_core* core) {
         alps_log(core, "failed T4_PRM_FEED_CONFIG_4 (%d)\n", ret);
         goto exit;
     }
-    pri_data.max_fingers = 5;
-
     if (!core->geometry_valid) {
         /* The Y range differs between T4 variants; use the probed geometry for inversion. */
         core->t4_y_max = pri_data.y_max;
@@ -406,8 +407,13 @@ static const uint32_t wake_delays_ms[] = { 10, 50, 100, 250, 500, 1000, 2000, 40
 
 static void schedule_wake_attempt(struct alps_core* core) {
     int ret = core->ops.schedule_wake(core->ops.ctx, wake_delays_ms[core->wake_attempt]);
-    if (ret != ALPS_OK)
-        alps_log(core, "Cannot schedule wake attempt %u: 0x%x\n", core->wake_attempt + 1, (unsigned)ret);
+    if (ret != ALPS_OK) {
+        /* Without a timer the device stays dead until the next sleep/wake cycle: try once more */
+        alps_log(core, "Cannot schedule wake attempt %u: 0x%x, trying again\n", core->wake_attempt + 1, (unsigned)ret);
+        ret = core->ops.schedule_wake(core->ops.ctx, wake_delays_ms[core->wake_attempt]);
+        if (ret != ALPS_OK)
+            alps_log(core, "Cannot schedule wake attempt %u: 0x%x\n", core->wake_attempt + 1, (unsigned)ret);
+    }
 }
 
 void alps_core_recovery(struct alps_core* core, enum alps_recovery_action action, uint64_t timestamp) {
@@ -417,6 +423,8 @@ void alps_core_recovery(struct alps_core* core, enum alps_recovery_action action
     switch (action) {
         case ALPS_ACTION_INITIAL_START:
             if (core->power_state == ALPS_ACTION_INITIAL_START) {
+                /* Deliberately synchronous: the geometry is published to VoodooInput by set_geometry(), and
+                 * VoodooInput reads it when it matches, right after start() returns. */
                 core->power_state = ALPS_ACTION_POWER_ON;
                 if (!initialise_device_with_retry(core, 0)) {
                     /* Keep trying with the wake back-off instead of leaving the touchpad dead until
@@ -762,7 +770,7 @@ void alps_core_open_client(struct alps_core* core, void* client) {
     void* previous = core->client;
     if (previous != client)
         core->sent_buttons = 0;
-    core->client = client;
+    __atomic_store_n(&core->client, client, __ATOMIC_RELEASE);
     alps_unlock(core);
     if (previous)
         core->ops.client_release(core->ops.ctx, previous);
@@ -773,7 +781,7 @@ bool alps_core_close_client(struct alps_core* core, void* client) {
     void* previous = NULL;
     if (client && core->client == client) {
         previous = core->client;
-        core->client = NULL;
+        __atomic_store_n(&core->client, (void*)NULL, __ATOMIC_RELEASE);
     }
     alps_unlock(core);
     if (!previous)
@@ -785,14 +793,15 @@ bool alps_core_close_client(struct alps_core* core, void* client) {
 void alps_core_release_client(struct alps_core* core) {
     alps_lock(core);
     void* previous = core->client;
-    core->client = NULL;
+    __atomic_store_n(&core->client, (void*)NULL, __ATOMIC_RELEASE);
     alps_unlock(core);
     if (previous)
         core->ops.client_release(core->ops.ctx, previous);
 }
 
 void* alps_core_client(const struct alps_core* core) {
-    return core->client;
+    /* No lock: open-state queries may come from contexts that hold it. The pointer is only compared. */
+    return __atomic_load_n(&core->client, __ATOMIC_ACQUIRE);
 }
 
 void alps_core_set_touchpad_enabled(struct alps_core* core, bool enable, uint64_t timestamp) {

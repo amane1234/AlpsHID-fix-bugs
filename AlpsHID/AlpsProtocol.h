@@ -44,7 +44,7 @@ extern "C" {
 
 /* Number of contact slots in the T4/U1 absolute reports as they come over the wire.
  * This is fixed by the hardware report layout (see the packed structs below) and is deliberately NOT
- * tied to MAX_TOUCHES. Code indexing contact[] must stay below it, e.g. with the max_fingers the device reports. */
+ * tied to MAX_TOUCHES. Code indexing contact[] must stay below it. The core always decodes all MAX_TOUCHES slots; empty slots are recognised by their contents. */
 #define ALPS_REPORT_MAX_CONTACTS 5
 
 #define U1_MOUSE_REPORT_ID 0x01 /* Mouse data ReportID */
