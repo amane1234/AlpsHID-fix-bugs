@@ -3,6 +3,10 @@
 This is a satellite kext which uses VoodooI2C's multitouch engine to bring native multitouch to the Alps touchpad using the HID protocol.
 Trackpoint(StickPointer) is supported aswell, including the buttons. 
 
+# Rust core (branch `rust-core`)
+
+The driver logic of `AlpsHID/AlpsCore.c` is ported to Rust (`AlpsCoreRust/`) with the same C ABI; the kext links the Rust object and a small C logging shim (`AlpsHID/AlpsCoreLog.c`). Building needs a Rust toolchain with the `x86_64-apple-darwin` target. See `AlpsCoreRust/README.md`.
+
 # Installation Considerations
 
 Should work when injected via Clover or OC, but you do need VoodooI2C / VoodooI2CHID.

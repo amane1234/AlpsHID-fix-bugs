@@ -8,6 +8,10 @@ The driver logic is plain C with no IOKit dependency; `AlpsHID/AlpsHID.cpp` is o
 
 `AlpsHID/AlpsProtocol.h` holds everything the driver does with untrusted device data: the T4/U1 report layouts, contact and trackstick decoding, register request packets, T4 reply validation, feature-reply coverage and sensor geometry. It has no IOKit dependency, so the kext and these host tests compile the same code.
 
+## Rust core
+
+`AlpsCoreRust/` is a port of `AlpsCore.c` with the same C ABI; the kext links it instead of `AlpsCore.c` (see `AlpsCoreRust/README.md`). `make -C Tests test-rust` runs `AlpsCoreTests.c`, a differential test of the protocol helpers (`RustProtocolDiff.c`) and a replay of `fuzz_core.c` against the Rust object. `make -C Tests test` still tests the C core, which stays as the reference.
+
 ## Unit tests
 
 ```bash

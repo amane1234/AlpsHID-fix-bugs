@@ -20,7 +20,11 @@ HEADERS := $(SRC_DIR)/AlpsProtocol.h $(SRC_DIR)/AlpsCore.h FakePlatform.h
 
 FUZZERS := fuzz_input_report fuzz_feature_reply fuzz_core
 
-.PHONY: test fuzz run-fuzz clean
+RUST_DIR := ../AlpsCoreRust
+RUST_OBJ := $(RUST_DIR)/target/obj/alps_core-test-exports.o
+RBUILD := build-rust
+
+.PHONY: test test-rust rust-object fuzz run-fuzz clean
 
 test: $(BUILD)/unit $(BUILD)/core
 	./$(BUILD)/unit
@@ -47,8 +51,30 @@ run-fuzz: fuzz
 		./$(BUILD)/$$f -max_total_time=$(FUZZ_SECONDS) -print_final_stats=1 $(BUILD)/corpus/$$f corpus/$$f || exit 1; \
 	done
 
+# The same core tests against the Rust core (AlpsCoreRust) instead of AlpsCore.c. The object is built with the
+# test-exports feature, which also exports the protocol helpers for RustProtocolDiff.c.
+test-rust: $(RBUILD)/core $(RBUILD)/protocol_diff $(RBUILD)/fuzz_core_replay
+	./$(RBUILD)/core
+	./$(RBUILD)/protocol_diff
+	./$(RBUILD)/fuzz_core_replay
+
+rust-object:
+	FEATURES=test-exports $(RUST_DIR)/build-object.sh
+
+$(RBUILD)/core: AlpsCoreTests.c $(SRC_DIR)/AlpsCoreLog.c rust-object $(HEADERS) | $(RBUILD)
+	$(CC) $(CFLAGS) $(SANITIZE) AlpsCoreTests.c $(SRC_DIR)/AlpsCoreLog.c $(RUST_OBJ) -o $@
+
+$(RBUILD)/protocol_diff: RustProtocolDiff.c $(SRC_DIR)/AlpsCoreLog.c rust-object $(HEADERS) | $(RBUILD)
+	$(CC) $(CFLAGS) $(SANITIZE) RustProtocolDiff.c $(SRC_DIR)/AlpsCoreLog.c $(RUST_OBJ) -o $@
+
+$(RBUILD)/fuzz_core_replay: fuzz_core.c fuzz_replay.c $(SRC_DIR)/AlpsCoreLog.c rust-object $(HEADERS) | $(RBUILD)
+	$(CC) $(CFLAGS) $(SANITIZE) fuzz_core.c fuzz_replay.c $(SRC_DIR)/AlpsCoreLog.c $(RUST_OBJ) -o $@
+
+$(RBUILD):
+	mkdir -p $@
+
 $(BUILD):
 	mkdir -p $@
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf $(BUILD) $(RBUILD)

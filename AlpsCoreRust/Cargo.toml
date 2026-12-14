@@ -1,0 +1,24 @@
+[package]
+name = "alps_core"
+version = "0.1.0"
+edition = "2021"
+description = "The ALPS HID driver core (device setup, power recovery, input state, delivery queue) in no_std Rust with the C ABI of AlpsCore.h"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# Also export the protocol helpers as alps_rs_*, so the host tests can compare them with AlpsProtocol.h
+test-exports = []
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false
+debug-assertions = false
+
+[profile.dev]
+panic = "abort"

@@ -222,6 +222,10 @@ void alps_core_release_input(struct alps_core* core, uint64_t timestamp);
 /* Drops queued snapshots when nothing can deliver any more (partial start, free) */
 void alps_core_discard_deliveries(struct alps_core* core);
 
+/* Forwards a printf-style message to ops.log (AlpsCoreLog.c). Used by the Rust implementation of this
+ * header (AlpsCoreRust), which cannot build a va_list; AlpsCore.c has its own static logger. */
+void alps_core_log(struct alps_core* core, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+
 #ifdef __cplusplus
 }
 #endif

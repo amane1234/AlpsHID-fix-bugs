@@ -21,6 +21,12 @@ jobs:
       - name: Unit tests (ASan, UBSan)
         run: make -C Tests test CC=clang-18
 
+      - name: Rust core unit tests
+        run: cargo test --lib --manifest-path AlpsCoreRust/Cargo.toml
+
+      - name: Rust core against the same tests, protocol differential, fuzz replay
+        run: make -C Tests test-rust CC=clang-18
+
       - name: Fuzz each target for 60 s
         run: make -C Tests run-fuzz CC=clang-18 FUZZ_SECONDS=60
 
