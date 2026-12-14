@@ -1,3 +1,4 @@
 [submodule "VoodooInput"]
 	path = VoodooInput
 	url = https://github.com/amane1234/VoodooInput.git
+	branch = rust-core
