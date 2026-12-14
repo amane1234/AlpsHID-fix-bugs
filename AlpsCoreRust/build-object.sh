@@ -23,7 +23,7 @@ undefined=$(nm -u "$out" | awk '{print $NF}' | sort -u)
 echo "undefined symbols: $(echo $undefined | tr '\n' ' ')"
 for symbol in $undefined; do
     case $symbol in
-        memset|memcpy|memmove|memcmp|bcmp|_memset|_memcpy|_memmove|_memcmp|_bcmp) ;;
+        memset|memcpy|memmove|memcmp|bcmp|___bzero|_memset|_memcpy|_memmove|_memcmp|_bcmp) ;;
         alps_core_log|_alps_core_log) ;;
         *) echo "unexpected undefined symbol: $symbol" >&2; exit 1 ;;
     esac
