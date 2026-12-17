@@ -13,6 +13,7 @@
 //! a va_list, which Rust cannot build.
 #![cfg_attr(not(test), no_std)]
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::mem::{offset_of, size_of};
@@ -25,12 +26,6 @@ pub use protocol::*;
 extern "C" {
     /// AlpsCoreLog.c: forwards to ops.log (when set) with a va_list
     fn alps_core_log(core: *mut alps_core, fmt: *const c_char, ...);
-}
-
-macro_rules! log {
-    ($core:expr, $fmt:literal $(, $arg:expr)*) => {
-        alps_core_log($core, $fmt.as_ptr() $(, $arg)*)
-    };
 }
 
 pub const ALPS_VENDOR: u32 = 0x44e;
@@ -217,38 +212,629 @@ const _: () = {
     assert!(cfg!(target_pointer_width = "64") && cfg!(target_endian = "little"));
 };
 
-// ---- field access without references ----
 
-macro_rules! f {
-    ($core:expr, $($field:tt)+) => { (*$core).$($field)+ };
-}
+// ---- the only place that touches the C memory ----
 
-unsafe fn atomic_u8<'a>(p: *mut u8) -> &'a AtomicU8 {
-    unsafe { AtomicU8::from_ptr(p) }
-}
+/// Access to the C side of the core: the `alps_core` fields, its ops, the delivery records and the platform's
+/// feature report buffer.
+///
+/// Everything unsafe in the core is in this module. A field is read or written on its own through the raw pointer
+/// and no Rust reference to the core or to a delivery is created, because client callbacks re-enter the core (see
+/// the crate documentation); the fields other threads read go through atomics, as before. The handles can only be
+/// made from pointers that come from C (`CoreRef::new`) or from the core itself (its embedded deliveries, its queue,
+/// `ops.alloc`), so their safe methods rely on the contract of `CoreRef::new`.
+mod access {
+    use super::*;
 
-unsafe fn set_ready(core: *mut alps_core, value: bool) {
-    unsafe { atomic_u8(addr_of_mut!((*core).ready)).store(value as u8, Ordering::Release) }
-}
+    #[derive(Clone, Copy)]
+    pub(super) struct CoreRef(*mut alps_core);
 
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_is_ready(core: *const alps_core) -> bool {
-    unsafe { atomic_u8(addr_of!((*core).ready) as *mut u8).load(Ordering::Acquire) != 0 }
-}
+    /// A delivery record: one of the two embedded in the core, or one from `ops.alloc`
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Delivery(*mut alps_delivery);
 
-unsafe fn lock(core: *mut alps_core) {
-    unsafe {
-        if let Some(op) = f!(core, ops.lock) {
-            op(f!(core, ops.ctx));
+    /// The six feature report ops, taken from the core at once (as the C did); None if one is missing
+    #[derive(Clone, Copy)]
+    pub(super) struct FeatureOps {
+        ctx: Ctx,
+        begin: unsafe extern "C" fn(Ctx, usize) -> c_int,
+        data: unsafe extern "C" fn(Ctx) -> *mut u8,
+        send: unsafe extern "C" fn(Ctx, u8) -> c_int,
+        begin_reply: unsafe extern "C" fn(Ctx, usize),
+        receive: unsafe extern "C" fn(Ctx, u8) -> c_int,
+        covers: unsafe extern "C" fn(Ctx, c_uint) -> bool,
+    }
+
+    /// The platform's feature report buffer, as `feature_data` returns it after `feature_begin(size)` or
+    /// `feature_begin_reply(size)`: `size` bytes
+    pub(super) struct FeatureBuffer(*mut u8, usize);
+
+    impl CoreRef {
+        /// # Safety
+        /// `core` points to an `alps_core` initialised by `alps_core_init()` with ops that follow AlpsCore.h, and stays
+        /// valid for the call. Its deliveries are the embedded ones or blocks of `size_of::<alps_delivery>()` bytes from
+        /// `ops.alloc`; client callbacks may re-enter the core; other threads touch only the atomic fields.
+        #[inline(always)]
+        pub(super) unsafe fn new(core: *mut alps_core) -> Self {
+            CoreRef(core)
+        }
+
+        // ops (each read from the core when it is used, as in C)
+
+        fn ctx(self) -> Ctx {
+            // SAFETY: CoreRef::new
+            unsafe { addr_of!((*self.0).ops.ctx).read() }
+        }
+
+        pub(super) fn lock(self) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.lock).read() } {
+                // SAFETY: the platform's op with its context
+                unsafe { op(self.ctx()) }
+            }
+        }
+
+        pub(super) fn unlock(self) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.unlock).read() } {
+                // SAFETY: as above
+                unsafe { op(self.ctx()) }
+            }
+        }
+
+        /// A new delivery record from ops.alloc, or None
+        pub(super) fn alloc_delivery(self) -> Option<Delivery> {
+            // SAFETY: CoreRef::new
+            let op = unsafe { addr_of!((*self.0).ops.alloc).read() }?;
+            // SAFETY: as above; a non-null result is a block of that size
+            let p = unsafe { op(self.ctx(), size_of::<alps_delivery>()) } as *mut alps_delivery;
+            if p.is_null() { None } else { Some(Delivery(p)) }
+        }
+
+        pub(super) fn release_memory(self, event: Delivery) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.release_memory).read() } {
+                // SAFETY: an allocated record goes back with its size
+                unsafe { op(self.ctx(), event.0 as *mut c_void, size_of::<alps_delivery>()) }
+            }
+        }
+
+        pub(super) fn client_retain(self, client: *mut c_void) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.client_retain).read() } {
+                // SAFETY: the platform's op; the client is opaque to the core
+                unsafe { op(self.ctx(), client) }
+            }
+        }
+
+        pub(super) fn client_release(self, client: *mut c_void) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.client_release).read() } {
+                // SAFETY: as above
+                unsafe { op(self.ctx(), client) }
+            }
+        }
+
+        /// Sends the delivery's touch event to the client
+        pub(super) fn send_touch(self, client: *mut c_void, event: Delivery) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.send_touch).read() } {
+                // SAFETY: the record is valid until it is released, after this call
+                unsafe { op(self.ctx(), client, addr_of!((*event.0).contacts)) }
+            }
+        }
+
+        /// Sends the delivery's pointer event to the client
+        pub(super) fn send_pointer(self, client: *mut c_void, event: Delivery) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.send_pointer).read() } {
+                // SAFETY: as above
+                unsafe { op(self.ctx(), client, addr_of!((*event.0).relative)) }
+            }
+        }
+
+        pub(super) fn feature_ops(self) -> Option<FeatureOps> {
+            // SAFETY: CoreRef::new
+            let ops = unsafe { addr_of!((*self.0).ops).read() };
+            Some(FeatureOps {
+                ctx: ops.ctx,
+                begin: ops.feature_begin?,
+                data: ops.feature_data?,
+                send: ops.feature_send?,
+                begin_reply: ops.feature_begin_reply?,
+                receive: ops.feature_receive?,
+                covers: ops.feature_covers?,
+            })
+        }
+
+        pub(super) fn lid_query(self) -> Option<bool> {
+            // SAFETY: CoreRef::new
+            let op = unsafe { addr_of!((*self.0).ops.lid_query).read() }?;
+            // SAFETY: the platform's op
+            Some(unsafe { op(self.ctx()) })
+        }
+
+        pub(super) fn sleep_ms(self, ms: u32) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.sleep_ms).read() } {
+                // SAFETY: the platform's op
+                unsafe { op(self.ctx(), ms) }
+            }
+        }
+
+        pub(super) fn schedule_wake(self, delay_ms: u32) -> Option<c_int> {
+            // SAFETY: CoreRef::new
+            let op = unsafe { addr_of!((*self.0).ops.schedule_wake).read() }?;
+            // SAFETY: the platform's op
+            Some(unsafe { op(self.ctx(), delay_ms) })
+        }
+
+        pub(super) fn cancel_wake(self) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.cancel_wake).read() } {
+                // SAFETY: the platform's op
+                unsafe { op(self.ctx()) }
+            }
+        }
+
+        pub(super) fn close_interface(self) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.close_interface).read() } {
+                // SAFETY: the platform's op
+                unsafe { op(self.ctx()) }
+            }
+        }
+
+        pub(super) fn set_geometry(self, lx: u32, ly: u32, px: u32, py: u32) {
+            // SAFETY: CoreRef::new
+            if let Some(op) = unsafe { addr_of!((*self.0).ops.set_geometry).read() } {
+                // SAFETY: the platform's op
+                unsafe { op(self.ctx(), lx, ly, px, py) }
+            }
+        }
+
+        // alps_core_log() (AlpsCoreLog.c) with the argument types each message uses
+
+        pub(super) fn log(self, fmt: &CStr) {
+            // SAFETY: a NUL-terminated format without conversions
+            unsafe { alps_core_log(self.0, fmt.as_ptr()) }
+        }
+        pub(super) fn log_d(self, fmt: &CStr, a: c_int) {
+            // SAFETY: the format has one %d
+            unsafe { alps_core_log(self.0, fmt.as_ptr(), a) }
+        }
+        pub(super) fn log_x(self, fmt: &CStr, a: c_uint) {
+            // SAFETY: the format has one %x or %u
+            unsafe { alps_core_log(self.0, fmt.as_ptr(), a) }
+        }
+        pub(super) fn log_dd(self, fmt: &CStr, a: c_int, b: c_int) {
+            // SAFETY: the format has two %d
+            unsafe { alps_core_log(self.0, fmt.as_ptr(), a, b) }
+        }
+        pub(super) fn log_uu(self, fmt: &CStr, a: c_uint, b: c_uint) {
+            // SAFETY: the format has two %u or %x
+            unsafe { alps_core_log(self.0, fmt.as_ptr(), a, b) }
+        }
+        pub(super) fn log_u5(self, fmt: &CStr, a: [c_uint; 5]) {
+            // SAFETY: the format has five %u
+            unsafe { alps_core_log(self.0, fmt.as_ptr(), a[0], a[1], a[2], a[3], a[4]) }
+        }
+
+        // the atomic fields
+
+        pub(super) fn is_ready(self) -> bool {
+            // SAFETY: CoreRef::new; the byte is shared with other threads only atomically
+            unsafe { AtomicU8::from_ptr(addr_of_mut!((*self.0).ready)) }.load(Ordering::Acquire) != 0
+        }
+        pub(super) fn set_ready(self, value: bool) {
+            // SAFETY: as above
+            unsafe { AtomicU8::from_ptr(addr_of_mut!((*self.0).ready)) }.store(value as u8, Ordering::Release)
+        }
+        fn lid_cell(self) -> &'static AtomicU32 {
+            // SAFETY: CoreRef::new; used for the duration of one atomic operation
+            unsafe { AtomicU32::from_ptr(addr_of_mut!((*self.0).lid_state)) }
+        }
+        pub(super) fn lid_state(self) -> u32 {
+            self.lid_cell().load(Ordering::Acquire)
+        }
+        pub(super) fn store_lid_state(self, state: u32) {
+            self.lid_cell().store(state, Ordering::Release)
+        }
+        /// Sets the state only while it is still unknown
+        pub(super) fn init_lid_state(self, state: u32) {
+            let _ = self.lid_cell().compare_exchange(ALPS_LID_UNKNOWN, state, Ordering::Release, Ordering::Relaxed);
+        }
+        fn client_cell(self) -> &'static AtomicPtr<c_void> {
+            // SAFETY: CoreRef::new; used for the duration of one atomic operation
+            unsafe { AtomicPtr::from_ptr(addr_of_mut!((*self.0).client)) }
+        }
+        pub(super) fn load_client(self) -> *mut c_void {
+            self.client_cell().load(Ordering::Acquire)
+        }
+        pub(super) fn store_client(self, client: *mut c_void) {
+            self.client_cell().store(client, Ordering::Release)
+        }
+        pub(super) fn touchpad_disabled(self) -> bool {
+            // SAFETY: CoreRef::new; shared only atomically
+            unsafe { AtomicU8::from_ptr(addr_of_mut!((*self.0).touchpad_disabled)) }.load(Ordering::Relaxed) != 0
+        }
+        pub(super) fn set_touchpad_disabled(self, disabled: bool) {
+            // SAFETY: as above
+            unsafe { AtomicU8::from_ptr(addr_of_mut!((*self.0).touchpad_disabled)) }.store(disabled as u8, Ordering::Relaxed)
+        }
+        pub(super) fn key_time(self) -> u64 {
+            // SAFETY: CoreRef::new; shared only atomically
+            unsafe { AtomicU64::from_ptr(addr_of_mut!((*self.0).key_time)) }.load(Ordering::Acquire)
+        }
+        pub(super) fn set_key_time(self, time: u64) {
+            // SAFETY: as above
+            unsafe { AtomicU64::from_ptr(addr_of_mut!((*self.0).key_time)) }.store(time, Ordering::Release)
+        }
+
+        // the contacts and the delivery queue
+
+        pub(super) fn contact(self, i: usize) -> alps_contact {
+            assert!(i < MAX_TOUCHES);
+            // SAFETY: CoreRef::new; i is in range
+            unsafe { addr_of!((*self.0).contacts[i]).read() }
+        }
+        /// Writes the fields one by one, as the C did, so the padding keeps its bytes
+        pub(super) fn set_contact(self, i: usize, c: alps_contact) {
+            assert!(i < MAX_TOUCHES);
+            // SAFETY: as above
+            unsafe {
+                let p = addr_of_mut!((*self.0).contacts[i]);
+                addr_of_mut!((*p).timestamp).write(c.timestamp);
+                addr_of_mut!((*p).valid).write(c.valid);
+                addr_of_mut!((*p).button_down).write(c.button_down);
+                addr_of_mut!((*p).active).write(c.active);
+                addr_of_mut!((*p).thumb).write(c.thumb);
+                addr_of_mut!((*p).x).write(c.x);
+                addr_of_mut!((*p).y).write(c.y);
+                addr_of_mut!((*p).prev_x).write(c.prev_x);
+                addr_of_mut!((*p).prev_y).write(c.prev_y);
+            }
+        }
+        /// The delivery's touch event: the input timestamp and a byte copy of the contacts, as the C did
+        pub(super) fn snapshot_contacts(self, event: Delivery) {
+            // SAFETY: CoreRef::new; the delivery is a different record from the core's contacts
+            unsafe {
+                addr_of_mut!((*event.0).contacts.timestamp).write(self.input_timestamp());
+                ptr::copy_nonoverlapping(addr_of!((*self.0).contacts), addr_of_mut!((*event.0).contacts.contacts), 1);
+            }
+        }
+        pub(super) fn first_delivery(self) -> Delivery {
+            Delivery(self.0.cast::<u8>().wrapping_add(offset_of!(alps_core, first_delivery)).cast())
+        }
+        pub(super) fn release_delivery(self) -> Delivery {
+            Delivery(self.0.cast::<u8>().wrapping_add(offset_of!(alps_core, release_delivery)).cast())
+        }
+        pub(super) fn delivery_head(self) -> Option<Delivery> {
+            Delivery::from_raw(self.delivery_head_ptr())
+        }
+        pub(super) fn set_delivery_head(self, event: Option<Delivery>) {
+            self.set_delivery_head_ptr(Delivery::to_raw(event))
+        }
+        pub(super) fn delivery_tail(self) -> Option<Delivery> {
+            Delivery::from_raw(self.delivery_tail_ptr())
+        }
+        pub(super) fn set_delivery_tail(self, event: Option<Delivery>) {
+            self.set_delivery_tail_ptr(Delivery::to_raw(event))
+        }
+    }
+
+    /// One getter and one setter per plain field, each a single read or write through the raw pointer
+    macro_rules! fields {
+        ($vis:vis $($field:ident, $get:ident, $set:ident: $t:ty;)*) => {
+            impl CoreRef {
+                $(
+                    #[inline(always)]
+                    #[allow(dead_code)]
+                    $vis fn $get(self) -> $t {
+                        // SAFETY: CoreRef::new
+                        unsafe { addr_of!((*self.0).$field).read() }
+                    }
+                    #[inline(always)]
+                    #[allow(dead_code)]
+                    $vis fn $set(self, value: $t) {
+                        // SAFETY: CoreRef::new
+                        unsafe { addr_of_mut!((*self.0).$field).write(value) }
+                    }
+                )*
+            }
+        };
+    }
+
+    fields! { pub(super)
+        dev_type, dev_type, set_dev_type: u32;
+        product_id, product_id, set_product_id: u32;
+        has_interface, has_interface, set_has_interface: u8;
+        max_after_typing, max_after_typing, set_max_after_typing: u64;
+        power_state, power_state, set_power_state: u32;
+        wake_attempt, wake_attempt, set_wake_attempt: c_uint;
+        geometry_valid, geometry_valid, set_geometry_valid: u8;
+        t4_y_max, t4_y_max, set_t4_y_max: u32;
+        t4_y_min, t4_y_min, set_t4_y_min: u32;
+        u1_button_count, u1_button_count, set_u1_button_count: u32;
+        has_stick, has_stick, set_has_stick: u8;
+        client, client, set_client_plain: *mut c_void;
+        input_timestamp, input_timestamp, set_input_timestamp: u64;
+        previous_thumb, previous_thumb, set_previous_thumb: c_int;
+        pad_buttons, pad_buttons, set_pad_buttons: u8;
+        stick_buttons, stick_buttons, set_stick_buttons: u8;
+        sent_buttons, sent_buttons, set_sent_buttons: u8;
+        lid_released, lid_released, set_lid_released: u8;
+        touchpad_released, touchpad_released, set_touchpad_released: u8;
+        delivering, delivering, set_delivering: u8;
+    }
+
+    // The queue pointers stay inside this module; the engine sees them as Delivery
+    fields! {
+        delivery_head, delivery_head_ptr, set_delivery_head_ptr: *mut alps_delivery;
+        delivery_tail, delivery_tail_ptr, set_delivery_tail_ptr: *mut alps_delivery;
+    }
+
+    impl Delivery {
+        fn from_raw(p: *mut alps_delivery) -> Option<Self> {
+            if p.is_null() { None } else { Some(Delivery(p)) }
+        }
+        fn to_raw(event: Option<Self>) -> *mut alps_delivery {
+            event.map_or(null_mut(), |e| e.0)
+        }
+
+        pub(super) fn client(self) -> *mut c_void {
+            // SAFETY: CoreRef::new (a delivery is valid while it is in the queue or embedded)
+            unsafe { addr_of!((*self.0).client).read() }
+        }
+        pub(super) fn set_client(self, client: *mut c_void) {
+            // SAFETY: as above
+            unsafe { addr_of_mut!((*self.0).client).write(client) }
+        }
+        pub(super) fn next(self) -> Option<Delivery> {
+            // SAFETY: as above
+            Delivery::from_raw(unsafe { addr_of!((*self.0).next).read() })
+        }
+        pub(super) fn set_next(self, next: Option<Delivery>) {
+            // SAFETY: as above
+            unsafe { addr_of_mut!((*self.0).next).write(Delivery::to_raw(next)) }
+        }
+        pub(super) fn touch(self) -> bool {
+            // SAFETY: as above
+            unsafe { addr_of!((*self.0).touch).read() != 0 }
+        }
+        pub(super) fn set_touch(self, value: bool) {
+            // SAFETY: as above
+            unsafe { addr_of_mut!((*self.0).touch).write(value as u8) }
+        }
+        pub(super) fn pointer(self) -> bool {
+            // SAFETY: as above
+            unsafe { addr_of!((*self.0).pointer).read() != 0 }
+        }
+        pub(super) fn set_pointer(self, value: bool) {
+            // SAFETY: as above
+            unsafe { addr_of_mut!((*self.0).pointer).write(value as u8) }
+        }
+        /// The pointer event, cleared byte for byte (padding included) first, as the C did
+        pub(super) fn set_relative(self, timestamp: u64, dx: i32, dy: i32, buttons: i32) {
+            // SAFETY: as above
+            unsafe {
+                let relative = addr_of_mut!((*self.0).relative);
+                ptr::write_bytes(relative as *mut u8, 0, size_of::<alps_pointer_event>());
+                addr_of_mut!((*relative).dx).write(dx);
+                addr_of_mut!((*relative).dy).write(dy);
+                addr_of_mut!((*relative).buttons).write(buttons);
+                addr_of_mut!((*relative).timestamp).write(timestamp);
+            }
+        }
+    }
+
+    impl FeatureOps {
+        pub(super) fn begin(&self, size: usize) -> c_int {
+            // SAFETY: the platform's op with its context
+            unsafe { (self.begin)(self.ctx, size) }
+        }
+        /// The buffer for a report of `size` bytes, after begin(size) or begin_reply(size)
+        pub(super) fn data(&self, size: usize) -> Option<FeatureBuffer> {
+            // SAFETY: as above
+            let p = unsafe { (self.data)(self.ctx) };
+            if p.is_null() { None } else { Some(FeatureBuffer(p, size)) }
+        }
+        pub(super) fn send(&self, id: u8) -> c_int {
+            // SAFETY: as above
+            unsafe { (self.send)(self.ctx, id) }
+        }
+        pub(super) fn begin_reply(&self, size: usize) {
+            // SAFETY: as above
+            unsafe { (self.begin_reply)(self.ctx, size) }
+        }
+        pub(super) fn receive(&self, id: u8) -> c_int {
+            // SAFETY: as above
+            unsafe { (self.receive)(self.ctx, id) }
+        }
+        pub(super) fn covers(&self, needed: c_uint) -> bool {
+            // SAFETY: as above
+            unsafe { (self.covers)(self.ctx, needed) }
+        }
+    }
+
+    impl FeatureBuffer {
+        /// Copies the whole request into the buffer (bytes.len() is the size it was asked for)
+        pub(super) fn fill(&self, bytes: &[u8]) {
+            assert!(bytes.len() <= self.1);
+            // SAFETY: the buffer holds self.1 bytes and is the platform's, not ours
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.0, bytes.len()) }
+        }
+        pub(super) fn first(&self) -> u8 {
+            // SAFETY: the buffer holds at least one byte (size > 0)
+            unsafe { self.0.read() }
+        }
+        /// Copies the first out.len() bytes of the buffer
+        pub(super) fn copy_to(&self, out: &mut [u8]) {
+            assert!(out.len() <= self.1);
+            // SAFETY: as in fill
+            unsafe { ptr::copy_nonoverlapping(self.0, out.as_mut_ptr(), out.len()) }
         }
     }
 }
 
-unsafe fn unlock(core: *mut alps_core) {
-    unsafe {
-        if let Some(op) = f!(core, ops.unlock) {
-            op(f!(core, ops.ctx));
-        }
+use access::{CoreRef, Delivery};
+use core::ffi::CStr;
+
+// ---- the C entry points: the pointer becomes a handle, the rest is safe code ----
+
+/// The core behind a pointer from C, or None for null
+///
+/// # Safety
+/// Unless null, `core` meets the contract of `CoreRef::new`.
+unsafe fn core_of(core: *const alps_core) -> Option<CoreRef> {
+    // SAFETY: the caller's contract above
+    if core.is_null() { None } else { Some(unsafe { CoreRef::new(core as *mut alps_core) }) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_is_ready(core: *const alps_core) -> bool {
+    // SAFETY: the caller passes an initialised core (never null here, as in C)
+    unsafe { CoreRef::new(core as *mut alps_core) }.is_ready()
+}
+
+/// Resets all state. ops must be complete.
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_init(core: *mut alps_core, ops: *const alps_core_ops) {
+    if core.is_null() || ops.is_null() {
+        return;
+    }
+    // SAFETY: the caller passes writable storage for the core and readable ops
+    let core = unsafe {
+        ptr::write_bytes(core as *mut u8, 0, size_of::<alps_core>());
+        ptr::copy_nonoverlapping(ops, addr_of_mut!((*core).ops), 1);
+        CoreRef::new(core)
+    };
+    core.set_dev_type(ALPS_DEV_U1);
+    core.set_power_state(ALPS_ACTION_INITIAL_START);
+    core.set_t4_y_min(T4_COUNT_PER_ELECTRODE);
+    core.set_previous_thumb(-1);
+    core.store_lid_state(ALPS_LID_UNKNOWN);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_recovery(core: *mut alps_core, action: u32, timestamp: u64) {
+    // SAFETY: the caller passes an initialised core or null
+    if let Some(core) = unsafe { core_of(core) } {
+        recovery(core, action, timestamp)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_wake_timer_fired(core: *mut alps_core, inactive: bool) {
+    // SAFETY: as above
+    if let Some(core) = unsafe { core_of(core) } {
+        wake_timer_fired(core, inactive)
+    }
+}
+
+/// Nothing can deliver any more: drop queued snapshots and their client references. Every queued
+/// event is normally delivered by the caller that queued it, so this only covers a partial start.
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_discard_deliveries(core: *mut alps_core) {
+    // SAFETY: as above
+    if let Some(core) = unsafe { core_of(core) } {
+        discard_deliveries(core)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_release_input(core: *mut alps_core, timestamp: u64) {
+    // SAFETY: as above
+    if let Some(core) = unsafe { core_of(core) } {
+        release_input(core, timestamp)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_handle_report(core: *mut alps_core, timestamp: u64, report_id: u32, data: *const u8, len: usize) {
+    // SAFETY: as above
+    let Some(core) = (unsafe { core_of(core) }) else { return };
+    if !core.is_ready() || data.is_null() {
+        return;
+    }
+    // SAFETY: the caller passes `len` readable bytes at `data`
+    handle_report(core, timestamp, report_id, unsafe { core::slice::from_raw_parts(data, len) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_lid_notification(core: *mut alps_core, closed: bool) {
+    // SAFETY: as above
+    if let Some(core) = unsafe { core_of(core) } {
+        core.store_lid_state(if closed { ALPS_LID_CLOSED } else { ALPS_LID_OPEN });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_lid_snapshot(core: *mut alps_core, closed: bool) {
+    // SAFETY: as above
+    if let Some(core) = unsafe { core_of(core) } {
+        // A notification during registration takes precedence over this snapshot.
+        core.init_lid_state(if closed { ALPS_LID_CLOSED } else { ALPS_LID_OPEN });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_lid_closed(core: *const alps_core) -> bool {
+    // SAFETY: the caller passes an initialised core (never null here, as in C)
+    lid_closed(unsafe { CoreRef::new(core as *mut alps_core) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_open_client(core: *mut alps_core, client: *mut c_void) {
+    // SAFETY: the caller passes an initialised core or null
+    if let Some(core) = unsafe { core_of(core) } {
+        open_client(core, client)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_close_client(core: *mut alps_core, client: *mut c_void) -> bool {
+    // SAFETY: as above
+    match unsafe { core_of(core) } {
+        Some(core) => close_client(core, client),
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_release_client(core: *mut alps_core) {
+    // SAFETY: as above
+    if let Some(core) = unsafe { core_of(core) } {
+        release_client(core)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_client(core: *const alps_core) -> *mut c_void {
+    // No lock: open-state queries may come from contexts that hold it. The pointer is only compared.
+    // SAFETY: the caller passes an initialised core (never null here, as in C)
+    unsafe { CoreRef::new(core as *mut alps_core) }.load_client()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_set_touchpad_enabled(core: *mut alps_core, enable: bool, timestamp: u64) {
+    // SAFETY: the caller passes an initialised core or null
+    if let Some(core) = unsafe { core_of(core) } {
+        set_touchpad_enabled(core, enable, timestamp)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_touchpad_enabled(core: *const alps_core) -> bool {
+    // SAFETY: the caller passes an initialised core (never null here, as in C)
+    !unsafe { CoreRef::new(core as *mut alps_core) }.touchpad_disabled()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn alps_core_key_pressed(core: *mut alps_core, absolute_time: u64) {
+    // SAFETY: the caller passes an initialised core or null
+    if let Some(core) = unsafe { core_of(core) } {
+        core.set_key_time(absolute_time);
     }
 }
 
@@ -279,116 +865,81 @@ pub extern "C" fn alps_dev_type_for_product(product: u32) -> u32 {
     }
 }
 
-/// Resets all state. ops must be complete.
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_init(core: *mut alps_core, ops: *const alps_core_ops) {
-    if core.is_null() || ops.is_null() {
-        return;
-    }
-    unsafe {
-        ptr::write_bytes(core as *mut u8, 0, size_of::<alps_core>());
-        ptr::copy_nonoverlapping(ops, addr_of_mut!((*core).ops), 1);
-        f!(core, dev_type) = ALPS_DEV_U1;
-        f!(core, power_state) = ALPS_ACTION_INITIAL_START;
-        f!(core, t4_y_min) = T4_COUNT_PER_ELECTRODE;
-        f!(core, previous_thumb) = -1;
-        f!(core, lid_state) = ALPS_LID_UNKNOWN;
-    }
-}
-
-// ---- feature report exchange ----
+// ---- feature report exchange (safe from here on) ----
 
 /// Writes the request (and for a read fetches and validates the reply into bytes). The order matters:
 /// the reply area is cleared before it is requested, so an empty or short reply cannot be mistaken for
 /// stale data, and only the bytes the transport proved to have written are used.
-unsafe fn exchange_feature(core: *mut alps_core, id: u8, bytes: *mut u8, size: usize, read: bool) -> c_int {
-    unsafe {
-        if f!(core, has_interface) == 0 || bytes.is_null() || size == 0 {
-            return ALPS_E_BADARG;
-        }
-        let ctx = f!(core, ops.ctx);
-        let (Some(begin), Some(data_of), Some(send), Some(begin_reply), Some(receive), Some(covers)) = (
-            f!(core, ops.feature_begin),
-            f!(core, ops.feature_data),
-            f!(core, ops.feature_send),
-            f!(core, ops.feature_begin_reply),
-            f!(core, ops.feature_receive),
-            f!(core, ops.feature_covers),
-        ) else {
-            return ALPS_E_GENERIC;
-        };
-
-        let mut ret = begin(ctx, size);
-        if ret != ALPS_OK {
-            return ret;
-        }
-        let mut data = data_of(ctx);
-        if data.is_null() {
-            return ALPS_E_GENERIC;
-        }
-        ptr::copy_nonoverlapping(bytes, data, size);
-        ret = send(ctx, id);
-        if ret != ALPS_OK || !read {
-            return ret;
-        }
-
-        begin_reply(ctx, size);
-        ret = receive(ctx, id);
-        if ret != ALPS_OK {
-            return ret;
-        }
-        // Some transports leave the descriptor length at capacity: coverage tells what was really written
-        let needed = alps_reply_length(id);
-        // Fetch the bytes again: the platform may have replaced its buffer while preparing the reply
-        data = data_of(ctx);
-        if data.is_null() {
-            return ALPS_E_GENERIC;
-        }
-        if needed as usize > size || !covers(ctx, needed) || *data != id {
-            return ALPS_E_IO;
-        }
-        ptr::copy_nonoverlapping(data, bytes, needed as usize);
-        ALPS_OK
+fn exchange_feature(core: CoreRef, id: u8, bytes: &mut [u8], read: bool) -> c_int {
+    let size = bytes.len();
+    if core.has_interface() == 0 || size == 0 {
+        return ALPS_E_BADARG;
     }
+    let Some(ops) = core.feature_ops() else { return ALPS_E_GENERIC };
+
+    let mut ret = ops.begin(size);
+    if ret != ALPS_OK {
+        return ret;
+    }
+    let Some(data) = ops.data(size) else { return ALPS_E_GENERIC };
+    data.fill(bytes);
+    ret = ops.send(id);
+    if ret != ALPS_OK || !read {
+        return ret;
+    }
+
+    ops.begin_reply(size);
+    ret = ops.receive(id);
+    if ret != ALPS_OK {
+        return ret;
+    }
+    // Some transports leave the descriptor length at capacity: coverage tells what was really written
+    let needed = alps_reply_length(id);
+    // Fetch the bytes again: the platform may have replaced its buffer while preparing the reply
+    let Some(data) = ops.data(size) else { return ALPS_E_GENERIC };
+    if needed as usize > size || !ops.covers(needed) || data.first() != id {
+        return ALPS_E_IO;
+    }
+    data.copy_to(&mut bytes[..needed as usize]);
+    ALPS_OK
 }
 
 // ---- register I/O ----
 
-unsafe fn u1_read_write_register(core: *mut alps_core, address: u32, read_val: *mut u8, write_val: u8, read: bool) -> c_int {
-    unsafe {
-        if f!(core, has_interface) == 0 || (read && read_val.is_null()) {
-            return ALPS_E_BADARG;
-        }
-        let mut input = [0u8; U1_FEATURE_REPORT_LEN];
-        alps_build_u1_request(address, read, write_val, &mut input);
-        let ret = exchange_feature(core, U1_FEATURE_REPORT_ID, input.as_mut_ptr(), input.len(), read);
-        if ret == ALPS_OK && read {
-            *read_val = input[6];
-        }
-        ret
+fn u1_read_write_register(core: CoreRef, address: u32, read_val: Option<&mut u8>, write_val: u8) -> c_int {
+    let read = read_val.is_some();
+    if core.has_interface() == 0 {
+        return ALPS_E_BADARG;
     }
+    let mut input = [0u8; U1_FEATURE_REPORT_LEN];
+    alps_build_u1_request(address, read, write_val, &mut input);
+    let ret = exchange_feature(core, U1_FEATURE_REPORT_ID, &mut input, read);
+    if let (ALPS_OK, Some(value)) = (ret, read_val) {
+        *value = input[6];
+    }
+    ret
 }
 
-unsafe fn t4_read_write_register(core: *mut alps_core, address: u32, read_val: *mut u8, write_val: u8, read: bool) -> c_int {
-    unsafe {
-        if f!(core, has_interface) == 0 || (read && read_val.is_null()) {
-            return ALPS_E_BADARG;
+fn t4_read_write_register(core: CoreRef, address: u32, read_val: Option<&mut u8>, write_val: u8) -> c_int {
+    let read = read_val.is_some();
+    if core.has_interface() == 0 {
+        return ALPS_E_BADARG;
+    }
+    let mut input = [0u8; T4_FEATURE_REPORT_LEN];
+    alps_build_t4_request(address, read, write_val, &mut input);
+    let ret = exchange_feature(core, T4_FEATURE_REPORT_ID, &mut input, read);
+    let Some(read_val) = read_val else { return ret };
+    if ret != ALPS_OK {
+        return ret;
+    }
+    match alps_parse_t4_reply(&input, address) {
+        Some(value) => {
+            *read_val = value;
+            ALPS_OK
         }
-        let mut input = [0u8; T4_FEATURE_REPORT_LEN];
-        alps_build_t4_request(address, read, write_val, &mut input);
-        let ret = exchange_feature(core, T4_FEATURE_REPORT_ID, input.as_mut_ptr(), input.len(), read);
-        if ret != ALPS_OK || !read {
-            return ret;
-        }
-        match alps_parse_t4_reply(&input, address) {
-            Some(value) => {
-                *read_val = value;
-                ALPS_OK
-            }
-            None => {
-                log!(core, c"invalid T4 reply for register %x\n", address as c_uint);
-                ALPS_E_IO
-            }
+        None => {
+            core.log_x(c"invalid T4 reply for register %x\n", address as c_uint);
+            ALPS_E_IO
         }
     }
 }
@@ -409,265 +960,238 @@ struct AlpsDev {
 }
 
 /// The register accesses of the T4 setup; returns the first failing status
-unsafe fn t4_probe(core: *mut alps_core, pri: &mut AlpsDev) -> c_int {
-    unsafe {
-        let mut tmp = 0u8;
-        if f!(core, geometry_valid) == 0 {
-            let buttonless = f!(core, product_id) == HID_PRODUCT_ID_T4_BTNLESS;
-            if buttonless {
-                let ret = t4_read_write_register(core, T4_PRM_ID_CONFIG_3, &mut tmp, 0, true);
-                if ret != ALPS_OK {
-                    log!(core, c"failed T4_PRM_ID_CONFIG_3 (%d)\n", ret);
-                    return ret;
-                }
+fn t4_probe(core: CoreRef, pri: &mut AlpsDev) -> c_int {
+    let mut tmp = 0u8;
+    if core.geometry_valid() == 0 {
+        let buttonless = core.product_id() == HID_PRODUCT_ID_T4_BTNLESS;
+        if buttonless {
+            let ret = t4_read_write_register(core, T4_PRM_ID_CONFIG_3, Some(&mut tmp), 0);
+            if ret != ALPS_OK {
+                core.log_d(c"failed T4_PRM_ID_CONFIG_3 (%d)\n", ret);
+                return ret;
             }
-            let g = alps_t4_geometry(buttonless, tmp);
-            pri.x_max = g.x_max;
-            pri.x_min = g.x_min;
-            pri.y_max = g.y_max;
-            pri.y_min = g.y_min;
-            pri.x_active_len_mm = g.x_active_len_mm;
-            pri.y_active_len_mm = g.y_active_len_mm;
-            pri.btn_cnt = 1;
         }
-
-        // Preserve unrelated configuration bits on every T4 variant, not only BTNLESS.
-        let mut ret = t4_read_write_register(core, PRM_SYS_CONFIG_1, &mut tmp, 0, true);
-        if ret != ALPS_OK {
-            log!(core, c"failed PRM_SYS_CONFIG_1 (%d)\n", ret);
-            return ret;
-        }
-        tmp |= 0x02;
-
-        ret = t4_read_write_register(core, PRM_SYS_CONFIG_1, null_mut(), tmp, false);
-        if ret != ALPS_OK {
-            log!(core, c"failed PRM_SYS_CONFIG_1 (%d)\n", ret);
-            return ret;
-        }
-
-        ret = t4_read_write_register(core, T4_PRM_FEED_CONFIG_1, null_mut(), T4_I2C_ABS, false);
-        if ret != ALPS_OK {
-            log!(core, c"failed T4_PRM_FEED_CONFIG_1 (%d)\n", ret);
-            return ret;
-        }
-
-        ret = t4_read_write_register(core, T4_PRM_FEED_CONFIG_4, null_mut(), T4_FEEDCFG4_ADVANCED_ABS_ENABLE, false);
-        if ret != ALPS_OK {
-            log!(core, c"failed T4_PRM_FEED_CONFIG_4 (%d)\n", ret);
-            return ret;
-        }
-        ALPS_OK
+        let g = alps_t4_geometry(buttonless, tmp);
+        pri.x_max = g.x_max;
+        pri.x_min = g.x_min;
+        pri.y_max = g.y_max;
+        pri.y_min = g.y_min;
+        pri.x_active_len_mm = g.x_active_len_mm;
+        pri.y_active_len_mm = g.y_active_len_mm;
+        pri.btn_cnt = 1;
     }
+
+    // Preserve unrelated configuration bits on every T4 variant, not only BTNLESS.
+    let mut ret = t4_read_write_register(core, PRM_SYS_CONFIG_1, Some(&mut tmp), 0);
+    if ret != ALPS_OK {
+        core.log_d(c"failed PRM_SYS_CONFIG_1 (%d)\n", ret);
+        return ret;
+    }
+    tmp |= 0x02;
+
+    ret = t4_read_write_register(core, PRM_SYS_CONFIG_1, None, tmp);
+    if ret != ALPS_OK {
+        core.log_d(c"failed PRM_SYS_CONFIG_1 (%d)\n", ret);
+        return ret;
+    }
+
+    ret = t4_read_write_register(core, T4_PRM_FEED_CONFIG_1, None, T4_I2C_ABS);
+    if ret != ALPS_OK {
+        core.log_d(c"failed T4_PRM_FEED_CONFIG_1 (%d)\n", ret);
+        return ret;
+    }
+
+    ret = t4_read_write_register(core, T4_PRM_FEED_CONFIG_4, None, T4_FEEDCFG4_ADVANCED_ABS_ENABLE);
+    if ret != ALPS_OK {
+        core.log_d(c"failed T4_PRM_FEED_CONFIG_4 (%d)\n", ret);
+        return ret;
+    }
+    ALPS_OK
 }
 
-unsafe fn set_geometry(core: *mut alps_core, lx: u32, ly: u32, px: u32, py: u32) {
-    unsafe {
-        if let Some(op) = f!(core, ops.set_geometry) {
-            op(f!(core, ops.ctx), lx, ly, px, py);
-        }
+fn t4_device_init(core: CoreRef) -> bool {
+    core.set_ready(false);
+
+    let mut pri = AlpsDev::default();
+
+    // has_interface is cleared on stop; this is also called from the wake-up path
+    if core.has_interface() == 0 {
+        core.log(c"HID interface not found\n");
+        return false;
     }
-}
-
-unsafe fn t4_device_init(core: *mut alps_core) -> bool {
-    unsafe {
-        set_ready(core, false);
-
-        let mut pri = AlpsDev::default();
-
-        // has_interface is cleared on stop; this is also called from the wake-up path
-        if f!(core, has_interface) == 0 {
-            log!(core, c"HID interface not found\n");
-            return false;
-        }
-        if t4_probe(core, &mut pri) != ALPS_OK {
-            f!(core, geometry_valid) = 0;
-            set_ready(core, false);
-            return false;
-        }
-        if f!(core, geometry_valid) == 0 {
-            // The Y range differs between T4 variants; use the probed geometry for inversion.
-            f!(core, t4_y_max) = pri.y_max;
-            f!(core, t4_y_min) = pri.y_min;
-            set_geometry(core, pri.x_max, pri.y_max, 10240, 6140);
-        }
-
-        f!(core, geometry_valid) = 1;
-        set_ready(core, true);
-        true
+    if t4_probe(core, &mut pri) != ALPS_OK {
+        core.set_geometry_valid(0);
+        core.set_ready(false);
+        return false;
     }
+    if core.geometry_valid() == 0 {
+        // The Y range differs between T4 variants; use the probed geometry for inversion.
+        core.set_t4_y_max(pri.y_max);
+        core.set_t4_y_min(pri.y_min);
+        core.set_geometry(pri.x_max, pri.y_max, 10240, 6140);
+    }
+
+    core.set_geometry_valid(1);
+    core.set_ready(true);
+    true
 }
 
 /// The register accesses of the U1 setup; returns the first failing status. Trackpoint setup is optional and
 /// never fails the setup.
-unsafe fn u1_probe(core: *mut alps_core, pri: &mut AlpsDev) -> c_int {
-    unsafe {
-        let mut tmp = 0u8;
-        let mut dev_ctrl = 0u8;
+fn u1_probe(core: CoreRef, pri: &mut AlpsDev) -> c_int {
+    let mut tmp = 0u8;
+    let mut dev_ctrl = 0u8;
 
-        // Read device control register.
-        let mut ret = u1_read_write_register(core, ADDRESS_U1_DEV_CTRL_1, &mut dev_ctrl, 0, true);
-        if ret != ALPS_OK {
-            return ret;
-        }
-
-        dev_ctrl &= !U1_DISABLE_DEV;
-        dev_ctrl |= U1_TP_ABS_MODE;
-
-        ret = u1_read_write_register(core, ADDRESS_U1_DEV_CTRL_1, null_mut(), dev_ctrl, false);
-        if ret != ALPS_OK {
-            return ret;
-        }
-
-        if f!(core, geometry_valid) == 0 {
-            // Read sensor geometry.
-            let (mut lines_x, mut lines_y, mut pitch_x, mut pitch_y, mut resolution) = (0u8, 0u8, 0u8, 0u8, 0u8);
-            for (address, value) in [
-                (ADDRESS_U1_NUM_SENS_X, &mut lines_x),
-                (ADDRESS_U1_NUM_SENS_Y, &mut lines_y),
-                (ADDRESS_U1_PITCH_SENS_X, &mut pitch_x),
-                (ADDRESS_U1_PITCH_SENS_Y, &mut pitch_y),
-                (ADDRESS_U1_RESO_DWN_ABS, &mut resolution),
-            ] {
-                ret = u1_read_write_register(core, address, value, 0, true);
-                if ret != ALPS_OK {
-                    return ret;
-                }
-            }
-
-            // Reject invalid geometry before calculating coordinate ranges.
-            let Some(g) = alps_u1_geometry(lines_x, lines_y, pitch_x, pitch_y, resolution) else {
-                log!(
-                    core,
-                    c"Invalid U1 geometry: sensors=%u,%u pitch=%u,%u resolution=%u\n",
-                    lines_x as c_uint,
-                    lines_y as c_uint,
-                    pitch_x as c_uint,
-                    pitch_y as c_uint,
-                    resolution as c_uint
-                );
-                return ALPS_E_GENERIC;
-            };
-
-            pri.x_active_len_mm = g.x_active_len_mm;
-            pri.y_active_len_mm = g.y_active_len_mm;
-            pri.x_max = g.x_max;
-            pri.x_min = g.x_min;
-            pri.y_max = g.y_max;
-            pri.y_min = g.y_min;
-        }
-
-        // Read button configuration.
-        ret = u1_read_write_register(core, ADDRESS_U1_PAD_BTN, &mut tmp, 0, true);
-        if ret != ALPS_OK {
-            return ret;
-        }
-        pri.btn_cnt = alps_u1_button_count(tmp);
-
-        // Detect optional trackpoint support.
-        ret = u1_read_write_register(core, ADDRESS_U1_DEVICE_TYP, &mut tmp, 0, true);
-        if ret != ALPS_OK {
-            return ret;
-        }
-
-        if tmp & U1_DEVTYPE_SP_SUPPORT != 0 {
-            dev_ctrl |= U1_SP_ABS_MODE;
-
-            ret = u1_read_write_register(core, ADDRESS_U1_DEV_CTRL_1, null_mut(), dev_ctrl, false);
-            if ret == ALPS_OK {
-                ret = u1_read_write_register(core, ADDRESS_U1_SP_BTN, &mut pri.sp_btn_info, 0, true);
-            }
-
-            if ret == ALPS_OK {
-                pri.has_sp = 1;
-            } else {
-                // Trackpoint initialization is optional.
-                log!(core, c"Trackpoint initialization failed: %d\n", ret);
-                pri.has_sp = 0;
-            }
-        }
-        ALPS_OK
+    // Read device control register.
+    let mut ret = u1_read_write_register(core, ADDRESS_U1_DEV_CTRL_1, Some(&mut dev_ctrl), 0);
+    if ret != ALPS_OK {
+        return ret;
     }
+
+    dev_ctrl &= !U1_DISABLE_DEV;
+    dev_ctrl |= U1_TP_ABS_MODE;
+
+    ret = u1_read_write_register(core, ADDRESS_U1_DEV_CTRL_1, None, dev_ctrl);
+    if ret != ALPS_OK {
+        return ret;
+    }
+
+    if core.geometry_valid() == 0 {
+        // Read sensor geometry.
+        let (mut lines_x, mut lines_y, mut pitch_x, mut pitch_y, mut resolution) = (0u8, 0u8, 0u8, 0u8, 0u8);
+        for (address, value) in [
+            (ADDRESS_U1_NUM_SENS_X, &mut lines_x),
+            (ADDRESS_U1_NUM_SENS_Y, &mut lines_y),
+            (ADDRESS_U1_PITCH_SENS_X, &mut pitch_x),
+            (ADDRESS_U1_PITCH_SENS_Y, &mut pitch_y),
+            (ADDRESS_U1_RESO_DWN_ABS, &mut resolution),
+        ] {
+            ret = u1_read_write_register(core, address, Some(value), 0);
+            if ret != ALPS_OK {
+                return ret;
+            }
+        }
+
+        // Reject invalid geometry before calculating coordinate ranges.
+        let Some(g) = alps_u1_geometry(lines_x, lines_y, pitch_x, pitch_y, resolution) else {
+            core.log_u5(
+                c"Invalid U1 geometry: sensors=%u,%u pitch=%u,%u resolution=%u\n",
+                [lines_x as c_uint, lines_y as c_uint, pitch_x as c_uint, pitch_y as c_uint, resolution as c_uint],
+            );
+            return ALPS_E_GENERIC;
+        };
+
+        pri.x_active_len_mm = g.x_active_len_mm;
+        pri.y_active_len_mm = g.y_active_len_mm;
+        pri.x_max = g.x_max;
+        pri.x_min = g.x_min;
+        pri.y_max = g.y_max;
+        pri.y_min = g.y_min;
+    }
+
+    // Read button configuration.
+    ret = u1_read_write_register(core, ADDRESS_U1_PAD_BTN, Some(&mut tmp), 0);
+    if ret != ALPS_OK {
+        return ret;
+    }
+    pri.btn_cnt = alps_u1_button_count(tmp);
+
+    // Detect optional trackpoint support.
+    ret = u1_read_write_register(core, ADDRESS_U1_DEVICE_TYP, Some(&mut tmp), 0);
+    if ret != ALPS_OK {
+        return ret;
+    }
+
+    if tmp & U1_DEVTYPE_SP_SUPPORT != 0 {
+        dev_ctrl |= U1_SP_ABS_MODE;
+
+        ret = u1_read_write_register(core, ADDRESS_U1_DEV_CTRL_1, None, dev_ctrl);
+        if ret == ALPS_OK {
+            ret = u1_read_write_register(core, ADDRESS_U1_SP_BTN, Some(&mut pri.sp_btn_info), 0);
+        }
+
+        if ret == ALPS_OK {
+            pri.has_sp = 1;
+        } else {
+            // Trackpoint initialization is optional.
+            core.log_d(c"Trackpoint initialization failed: %d\n", ret);
+            pri.has_sp = 0;
+        }
+    }
+    ALPS_OK
 }
 
-unsafe fn u1_device_init(core: *mut alps_core) -> bool {
-    unsafe {
-        set_ready(core, false);
+fn u1_device_init(core: CoreRef) -> bool {
+    core.set_ready(false);
 
-        let mut pri = AlpsDev::default();
+    let mut pri = AlpsDev::default();
 
-        if f!(core, has_interface) == 0 {
-            return false;
-        }
-
-        let ret = u1_probe(core, &mut pri);
-        if ret != ALPS_OK {
-            f!(core, geometry_valid) = 0;
-            log!(core, c"U1 initialization failed: %d\n", ret);
-            set_ready(core, false);
-            return false;
-        }
-
-        if f!(core, geometry_valid) == 0 {
-            set_geometry(core, pri.x_max, pri.y_max, pri.x_active_len_mm.wrapping_mul(10), pri.y_active_len_mm.wrapping_mul(10));
-        }
-
-        // the geometry was read fine; only the optional trackpoint setup can have failed
-        f!(core, geometry_valid) = 1;
-        f!(core, u1_button_count) = pri.btn_cnt;
-        f!(core, has_stick) = (pri.has_sp != 0) as u8;
-        set_ready(core, true);
-        true
+    if core.has_interface() == 0 {
+        return false;
     }
+
+    let ret = u1_probe(core, &mut pri);
+    if ret != ALPS_OK {
+        core.set_geometry_valid(0);
+        core.log_d(c"U1 initialization failed: %d\n", ret);
+        core.set_ready(false);
+        return false;
+    }
+
+    if core.geometry_valid() == 0 {
+        core.set_geometry(pri.x_max, pri.y_max, pri.x_active_len_mm.wrapping_mul(10), pri.y_active_len_mm.wrapping_mul(10));
+    }
+
+    // the geometry was read fine; only the optional trackpoint setup can have failed
+    core.set_geometry_valid(1);
+    core.set_u1_button_count(pri.btn_cnt);
+    core.set_has_stick((pri.has_sp != 0) as u8);
+    core.set_ready(true);
+    true
 }
 
-unsafe fn initialise_device(core: *mut alps_core) -> bool {
-    unsafe {
-        // The interface can disappear while a wake-up is pending
-        if f!(core, has_interface) == 0 {
-            set_ready(core, false);
-            return false;
-        }
-        match f!(core, dev_type) {
-            ALPS_DEV_T4 => return t4_device_init(core),
-            ALPS_DEV_U1 => return u1_device_init(core),
-            _ => {}
-        }
-        set_ready(core, false);
-        false
+fn initialise_device(core: CoreRef) -> bool {
+    // The interface can disappear while a wake-up is pending
+    if core.has_interface() == 0 {
+        core.set_ready(false);
+        return false;
     }
+    match core.dev_type() {
+        ALPS_DEV_T4 => return t4_device_init(core),
+        ALPS_DEV_U1 => return u1_device_init(core),
+        _ => {}
+    }
+    core.set_ready(false);
+    false
 }
 
 /// initialise_device() with back-off: the touchpad needs time to answer after a power loss (S4).
 /// first_delay_ms is the settle time before the first attempt.
-unsafe fn initialise_device_with_retry(core: *mut alps_core, first_delay_ms: u32) -> bool {
+fn initialise_device_with_retry(core: CoreRef, first_delay_ms: u32) -> bool {
     // Delay (ms) before every further attempt: the firmware needs time to come back after a power loss
     const RETRY_DELAYS_MS: [u32; 5] = [50, 100, 250, 500, 1000];
     const ATTEMPTS: c_int = 1 + RETRY_DELAYS_MS.len() as c_int;
 
-    unsafe {
-        for attempt in 0..ATTEMPTS {
-            let delay_ms = if attempt == 0 { first_delay_ms } else { RETRY_DELAYS_MS[attempt as usize - 1] };
+    for attempt in 0..ATTEMPTS {
+        let delay_ms = if attempt == 0 { first_delay_ms } else { RETRY_DELAYS_MS[attempt as usize - 1] };
 
-            if delay_ms != 0 {
-                if let Some(sleep) = f!(core, ops.sleep_ms) {
-                    sleep(f!(core, ops.ctx), delay_ms);
-                }
-            }
-
-            // The device may have been terminated while we were waiting
-            if f!(core, has_interface) == 0 {
-                break;
-            }
-
-            if initialise_device(core) {
-                log!(core, c"Initialization succeeded (attempt %d/%d)\n", attempt + 1, ATTEMPTS);
-                return true;
-            }
-
-            log!(core, c"Initialization failed (attempt %d/%d)\n", attempt + 1, ATTEMPTS);
+        if delay_ms != 0 {
+            core.sleep_ms(delay_ms);
         }
-        false
+
+        // The device may have been terminated while we were waiting
+        if core.has_interface() == 0 {
+            break;
+        }
+
+        if initialise_device(core) {
+            core.log_dd(c"Initialization succeeded (attempt %d/%d)\n", attempt + 1, ATTEMPTS);
+            return true;
+        }
+
+        core.log_dd(c"Initialization failed (attempt %d/%d)\n", attempt + 1, ATTEMPTS);
     }
+    false
 }
 
 // ---- power and start/stop recovery ----
@@ -677,608 +1201,419 @@ unsafe fn initialise_device_with_retry(core: *mut alps_core, first_delay_ms: u32
 const WAKE_DELAYS_MS: [u32; 10] = [10, 50, 100, 250, 500, 1000, 2000, 4000, 8000, 8000];
 const WAKE_ATTEMPT_COUNT: c_uint = WAKE_DELAYS_MS.len() as c_uint;
 
-unsafe fn schedule_wake(core: *mut alps_core) -> c_int {
-    unsafe {
-        let attempt = f!(core, wake_attempt) as usize;
-        let delay = WAKE_DELAYS_MS.get(attempt).copied().unwrap_or(WAKE_DELAYS_MS[WAKE_DELAYS_MS.len() - 1]);
-        match f!(core, ops.schedule_wake) {
-            Some(op) => op(f!(core, ops.ctx), delay),
-            None => ALPS_E_GENERIC,
-        }
-    }
+fn schedule_wake(core: CoreRef) -> c_int {
+    let attempt = core.wake_attempt() as usize;
+    let delay = WAKE_DELAYS_MS.get(attempt).copied().unwrap_or(WAKE_DELAYS_MS[WAKE_DELAYS_MS.len() - 1]);
+    core.schedule_wake(delay).unwrap_or(ALPS_E_GENERIC)
 }
 
-unsafe fn schedule_wake_attempt(core: *mut alps_core) {
-    unsafe {
-        let mut ret = schedule_wake(core);
+fn schedule_wake_attempt(core: CoreRef) {
+    let mut ret = schedule_wake(core);
+    if ret != ALPS_OK {
+        // Without a timer the device stays dead until the next sleep/wake cycle: try once more
+        core.log_uu(c"Cannot schedule wake attempt %u: 0x%x, trying again\n", core.wake_attempt().wrapping_add(1), ret as c_uint);
+        ret = schedule_wake(core);
         if ret != ALPS_OK {
-            // Without a timer the device stays dead until the next sleep/wake cycle: try once more
-            log!(core, c"Cannot schedule wake attempt %u: 0x%x, trying again\n", f!(core, wake_attempt).wrapping_add(1), ret as c_uint);
-            ret = schedule_wake(core);
-            if ret != ALPS_OK {
-                log!(core, c"Cannot schedule wake attempt %u: 0x%x\n", f!(core, wake_attempt).wrapping_add(1), ret as c_uint);
-            }
+            core.log_uu(c"Cannot schedule wake attempt %u: 0x%x\n", core.wake_attempt().wrapping_add(1), ret as c_uint);
         }
     }
 }
 
-unsafe fn cancel_wake(core: *mut alps_core) {
-    unsafe {
-        if let Some(op) = f!(core, ops.cancel_wake) {
-            op(f!(core, ops.ctx));
-        }
+fn recovery(core: CoreRef, action: u32, timestamp: u64) {
+    if core.power_state() == ALPS_ACTION_STOP {
+        return;
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_recovery(core: *mut alps_core, action: u32, timestamp: u64) {
-    unsafe {
-        if core.is_null() || f!(core, power_state) == ALPS_ACTION_STOP {
-            return;
-        }
-        match action {
-            ALPS_ACTION_INITIAL_START => {
-                if f!(core, power_state) == ALPS_ACTION_INITIAL_START {
-                    // set_geometry() publishes the geometry and makes the driver visible to VoodooInput, which needs
-                    // it when it starts. Synchronous so that in the normal case everything is ready when start()
-                    // returns; if this attempt fails, the background retry publishes it later.
-                    f!(core, power_state) = ALPS_ACTION_POWER_ON;
-                    if !initialise_device_with_retry(core, 0) {
-                        // Keep trying with the wake back-off instead of leaving the touchpad dead until
-                        // the next sleep/wake cycle (POWER_ON is only acted on after a POWER_OFF)
-                        log!(core, c"Initial device setup failed, retrying in the background\n");
-                        f!(core, wake_attempt) = 0;
-                        schedule_wake_attempt(core);
-                    }
-                }
-            }
-            ALPS_ACTION_POWER_ON => {
-                if f!(core, power_state) == ALPS_ACTION_POWER_OFF {
-                    f!(core, power_state) = action;
-                    f!(core, wake_attempt) = 0;
+    match action {
+        ALPS_ACTION_INITIAL_START => {
+            if core.power_state() == ALPS_ACTION_INITIAL_START {
+                // set_geometry() publishes the geometry and makes the driver visible to VoodooInput, which needs
+                // it when it starts. Synchronous so that in the normal case everything is ready when start()
+                // returns; if this attempt fails, the background retry publishes it later.
+                core.set_power_state(ALPS_ACTION_POWER_ON);
+                if !initialise_device_with_retry(core, 0) {
+                    // Keep trying with the wake back-off instead of leaving the touchpad dead until
+                    // the next sleep/wake cycle (POWER_ON is only acted on after a POWER_OFF)
+                    core.log(c"Initial device setup failed, retrying in the background\n");
+                    core.set_wake_attempt(0);
                     schedule_wake_attempt(core);
                 }
             }
-            ALPS_ACTION_POWER_OFF => {
-                f!(core, power_state) = action;
-                cancel_wake(core);
-                f!(core, wake_attempt) = 0;
-                set_ready(core, false);
-                alps_core_release_input(core, timestamp);
-                log!(core, c"Going to sleep\n");
-            }
-            ALPS_ACTION_STOP => {
-                f!(core, power_state) = action;
-                cancel_wake(core);
-                set_ready(core, false);
-                if f!(core, has_interface) != 0 {
-                    if let Some(op) = f!(core, ops.close_interface) {
-                        op(f!(core, ops.ctx));
-                    }
-                    f!(core, has_interface) = 0;
-                }
-            }
-            _ => {}
         }
+        ALPS_ACTION_POWER_ON => {
+            if core.power_state() == ALPS_ACTION_POWER_OFF {
+                core.set_power_state(action);
+                core.set_wake_attempt(0);
+                schedule_wake_attempt(core);
+            }
+        }
+        ALPS_ACTION_POWER_OFF => {
+            core.set_power_state(action);
+            core.cancel_wake();
+            core.set_wake_attempt(0);
+            core.set_ready(false);
+            release_input(core, timestamp);
+            core.log(c"Going to sleep\n");
+        }
+        ALPS_ACTION_STOP => {
+            core.set_power_state(action);
+            core.cancel_wake();
+            core.set_ready(false);
+            if core.has_interface() != 0 {
+                core.close_interface();
+                core.set_has_interface(0);
+            }
+        }
+        _ => {}
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_wake_timer_fired(core: *mut alps_core, inactive: bool) {
-    unsafe {
-        if core.is_null()
-            || f!(core, power_state) != ALPS_ACTION_POWER_ON
-            || inactive
-            || f!(core, has_interface) == 0
-            || alps_core_is_ready(core)
-        {
-            return;
-        }
+fn wake_timer_fired(core: CoreRef, inactive: bool) {
+    if core.power_state() != ALPS_ACTION_POWER_ON || inactive || core.has_interface() == 0 || core.is_ready() {
+        return;
+    }
 
-        f!(core, wake_attempt) = f!(core, wake_attempt).wrapping_add(1);
-        let attempt = f!(core, wake_attempt);
-        if initialise_device(core) {
-            log!(core, c"Wake initialization succeeded (attempt %u/%u)\n", attempt, WAKE_ATTEMPT_COUNT);
-            return;
-        }
+    core.set_wake_attempt(core.wake_attempt().wrapping_add(1));
+    let attempt = core.wake_attempt();
+    if initialise_device(core) {
+        core.log_uu(c"Wake initialization succeeded (attempt %u/%u)\n", attempt, WAKE_ATTEMPT_COUNT);
+        return;
+    }
 
-        log!(core, c"Wake initialization failed (attempt %u/%u)\n", attempt, WAKE_ATTEMPT_COUNT);
-        if attempt < WAKE_ATTEMPT_COUNT {
-            schedule_wake_attempt(core);
-        }
+    core.log_uu(c"Wake initialization failed (attempt %u/%u)\n", attempt, WAKE_ATTEMPT_COUNT);
+    if attempt < WAKE_ATTEMPT_COUNT {
+        schedule_wake_attempt(core);
     }
 }
 
 // ---- delivery queue ----
 
-unsafe fn client_retain(core: *mut alps_core, client: *mut c_void) {
-    unsafe {
-        if let Some(op) = f!(core, ops.client_retain) {
-            op(f!(core, ops.ctx), client);
-        }
+/// Called with the lock held. Returns None without a client or when no memory is left.
+fn reserve_delivery_locked(core: CoreRef, release: bool) -> Option<Delivery> {
+    if core.client().is_null() {
+        return None;
     }
-}
-
-unsafe fn client_release(core: *mut alps_core, client: *mut c_void) {
-    unsafe {
-        if let Some(op) = f!(core, ops.client_release) {
-            op(f!(core, ops.ctx), client);
-        }
-    }
-}
-
-unsafe fn release_memory(core: *mut alps_core, p: *mut alps_delivery) {
-    unsafe {
-        if let Some(op) = f!(core, ops.release_memory) {
-            op(f!(core, ops.ctx), p as *mut c_void, size_of::<alps_delivery>());
-        }
-    }
-}
-
-/// Called with the lock held. Returns NULL without a client or when no memory is left.
-unsafe fn reserve_delivery_locked(core: *mut alps_core, release: bool) -> *mut alps_delivery {
-    unsafe {
-        if f!(core, client).is_null() {
-            return null_mut();
-        }
-        let mut event = addr_of_mut!((*core).first_delivery);
-        if !f!(event, client).is_null() {
-            if release && f!(core, release_delivery.client).is_null() {
-                event = addr_of_mut!((*core).release_delivery);
-            } else {
-                event = match f!(core, ops.alloc) {
-                    Some(alloc) => alloc(f!(core, ops.ctx), size_of::<alps_delivery>()) as *mut alps_delivery,
-                    None => null_mut(),
-                };
-            }
-        }
-        if event.is_null() {
-            return null_mut();
-        }
-        f!(event, client) = f!(core, client);
-        client_retain(core, f!(event, client));
-        f!(event, next) = null_mut();
-        f!(event, touch) = 0;
-        f!(event, pointer) = 0;
-        if !f!(core, delivery_tail).is_null() {
-            f!(f!(core, delivery_tail), next) = event;
+    let mut event = Some(core.first_delivery());
+    if !core.first_delivery().client().is_null() {
+        if release && core.release_delivery().client().is_null() {
+            event = Some(core.release_delivery());
         } else {
-            f!(core, delivery_head) = event;
+            event = core.alloc_delivery();
         }
-        f!(core, delivery_tail) = event;
-        event
     }
+    let event = event?;
+    event.set_client(core.client());
+    core.client_retain(event.client());
+    event.set_next(None);
+    event.set_touch(false);
+    event.set_pointer(false);
+    match core.delivery_tail() {
+        Some(tail) => tail.set_next(Some(event)),
+        None => core.set_delivery_head(Some(event)),
+    }
+    core.set_delivery_tail(Some(event));
+    Some(event)
+}
+
+fn is_embedded(core: CoreRef, event: Delivery) -> bool {
+    event == core.first_delivery() || event == core.release_delivery()
 }
 
 /// Called with the lock held. Reentrant reports append behind the current
 /// delivery, including releases, without recursing into the client.
-unsafe fn unlock_and_deliver(core: *mut alps_core) {
-    unsafe {
-        if f!(core, delivering) != 0 || f!(core, delivery_head).is_null() {
-            unlock(core);
-            return;
-        }
-        f!(core, delivering) = 1;
-        while !f!(core, delivery_head).is_null() {
-            let event = f!(core, delivery_head);
-            f!(core, delivery_head) = f!(event, next);
-            if f!(core, delivery_head).is_null() {
-                f!(core, delivery_tail) = null_mut();
-            }
-            let client = f!(event, client);
-            let mut current = client == f!(core, client);
-            unlock(core);
-            let ctx = f!(core, ops.ctx);
-            if current && f!(event, touch) != 0 {
-                if let Some(op) = f!(core, ops.send_touch) {
-                    op(ctx, client, addr_of!((*event).contacts));
-                }
-            }
-            if current && f!(event, touch) != 0 && f!(event, pointer) != 0 {
-                lock(core);
-                current = client == f!(core, client);
-                unlock(core);
-            }
-            if current && f!(event, pointer) != 0 {
-                if let Some(op) = f!(core, ops.send_pointer) {
-                    op(ctx, client, addr_of!((*event).relative));
-                }
-            }
-            client_release(core, client);
-            let embedded = event == addr_of_mut!((*core).first_delivery) || event == addr_of_mut!((*core).release_delivery);
-            if !embedded {
-                release_memory(core, event);
-            }
-            lock(core);
-            if embedded {
-                f!(event, client) = null_mut();
-            }
-        }
-        f!(core, delivering) = 0;
-        unlock(core);
+fn unlock_and_deliver(core: CoreRef) {
+    if core.delivering() != 0 || core.delivery_head().is_none() {
+        core.unlock();
+        return;
     }
+    core.set_delivering(1);
+    while let Some(event) = core.delivery_head() {
+        core.set_delivery_head(event.next());
+        if core.delivery_head().is_none() {
+            core.set_delivery_tail(None);
+        }
+        let client = event.client();
+        let mut current = client == core.client();
+        core.unlock();
+        if current && event.touch() {
+            core.send_touch(client, event);
+        }
+        if current && event.touch() && event.pointer() {
+            core.lock();
+            current = client == core.client();
+            core.unlock();
+        }
+        if current && event.pointer() {
+            core.send_pointer(client, event);
+        }
+        core.client_release(client);
+        let embedded = is_embedded(core, event);
+        if !embedded {
+            core.release_memory(event);
+        }
+        core.lock();
+        if embedded {
+            event.set_client(null_mut());
+        }
+    }
+    core.set_delivering(0);
+    core.unlock();
 }
 
-/// Nothing can deliver any more: drop queued snapshots and their client references. Every queued
-/// event is normally delivered by the caller that queued it, so this only covers a partial start.
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_discard_deliveries(core: *mut alps_core) {
-    unsafe {
-        if core.is_null() {
-            return;
+fn discard_deliveries(core: CoreRef) {
+    while let Some(event) = core.delivery_head() {
+        core.set_delivery_head(event.next());
+        if !event.client().is_null() {
+            core.client_release(event.client());
+            event.set_client(null_mut());
         }
-        while !f!(core, delivery_head).is_null() {
-            let event = f!(core, delivery_head);
-            f!(core, delivery_head) = f!(event, next);
-            if !f!(event, client).is_null() {
-                client_release(core, f!(event, client));
-                f!(event, client) = null_mut();
-            }
-            if event != addr_of_mut!((*core).first_delivery) && event != addr_of_mut!((*core).release_delivery) {
-                release_memory(core, event);
-            }
+        if !is_embedded(core, event) {
+            core.release_memory(event);
         }
-        f!(core, delivery_tail) = null_mut();
     }
+    core.set_delivery_tail(None);
 }
 
 // ---- input state ----
 
-unsafe fn set_pointer_locked(core: *mut alps_core, event: *mut alps_delivery, timestamp: u64, dx: i32, dy: i32) {
-    unsafe {
-        let buttons = f!(core, pad_buttons) | f!(core, stick_buttons);
-        if dx == 0 && dy == 0 && buttons == f!(core, sent_buttons) {
-            return;
-        }
-        f!(core, sent_buttons) = buttons;
-        f!(event, pointer) = 1;
-        let relative = addr_of_mut!((*event).relative);
-        ptr::write_bytes(relative as *mut u8, 0, size_of::<alps_pointer_event>());
-        f!(event, relative.dx) = dx;
-        f!(event, relative.dy) = dy;
-        f!(event, relative.buttons) = buttons as i32;
-        f!(event, relative.timestamp) = timestamp;
+fn set_pointer_locked(core: CoreRef, event: Delivery, timestamp: u64, dx: i32, dy: i32) {
+    let buttons = core.pad_buttons() | core.stick_buttons();
+    if dx == 0 && dy == 0 && buttons == core.sent_buttons() {
+        return;
     }
+    core.set_sent_buttons(buttons);
+    event.set_pointer(true);
+    event.set_relative(timestamp, dx, dy, buttons as i32);
 }
 
-unsafe fn snapshot_contacts(core: *mut alps_core, event: *mut alps_delivery) {
-    unsafe {
-        f!(event, touch) = 1;
-        f!(event, contacts.timestamp) = f!(core, input_timestamp);
-        ptr::copy_nonoverlapping(addr_of!((*core).contacts), addr_of_mut!((*event).contacts.contacts), 1);
-    }
+fn snapshot_contacts(core: CoreRef, event: Delivery) {
+    event.set_touch(true);
+    core.snapshot_contacts(event);
 }
 
 /// Release both endpoints before input is disabled. Clear cached source state
 /// even if the VoodooInput client has already disconnected.
-unsafe fn release_input_locked(core: *mut alps_core, timestamp: u64, release_stick: bool) -> bool {
-    unsafe {
-        let event = reserve_delivery_locked(core, true);
-        if !f!(core, client).is_null() && event.is_null() {
-            return false;
-        }
-        f!(core, pad_buttons) = 0;
-        if release_stick {
-            f!(core, stick_buttons) = 0;
-        }
-        for i in 0..MAX_TOUCHES {
-            let contact = addr_of_mut!((*core).contacts[i]);
-            f!(contact, valid) = (f!(contact, active) != 0 || (f!(contact, valid) != 0 && f!(contact, button_down) != 0)) as u8;
-            f!(contact, active) = 0;
-            f!(contact, button_down) = 0;
-            f!(contact, timestamp) = timestamp;
-        }
-        f!(core, input_timestamp) = timestamp;
-        if !event.is_null() {
-            snapshot_contacts(core, event);
-            set_pointer_locked(core, event, timestamp, 0, 0);
-        }
-        true
+fn release_input_locked(core: CoreRef, timestamp: u64, release_stick: bool) -> bool {
+    let event = reserve_delivery_locked(core, true);
+    if !core.client().is_null() && event.is_none() {
+        return false;
     }
+    core.set_pad_buttons(0);
+    if release_stick {
+        core.set_stick_buttons(0);
+    }
+    for i in 0..MAX_TOUCHES {
+        let mut contact = core.contact(i);
+        contact.valid = (contact.active != 0 || (contact.valid != 0 && contact.button_down != 0)) as u8;
+        contact.active = 0;
+        contact.button_down = 0;
+        contact.timestamp = timestamp;
+        core.set_contact(i, contact);
+    }
+    core.set_input_timestamp(timestamp);
+    if let Some(event) = event {
+        snapshot_contacts(core, event);
+        set_pointer_locked(core, event, timestamp, 0, 0);
+    }
+    true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_release_input(core: *mut alps_core, timestamp: u64) {
-    unsafe {
-        if core.is_null() {
-            return;
-        }
-        lock(core);
-        release_input_locked(core, timestamp, true);
-        unlock_and_deliver(core);
-    }
+fn release_input(core: CoreRef, timestamp: u64) {
+    core.lock();
+    release_input_locked(core, timestamp, true);
+    unlock_and_deliver(core);
 }
 
-unsafe fn suppress_contacts(core: *const alps_core, timestamp: u64) -> bool {
-    unsafe {
-        let key = AtomicU64::from_ptr(addr_of!((*core).key_time) as *mut u64).load(Ordering::Acquire);
-        key != 0 && timestamp >= key && timestamp - key < f!(core, max_after_typing)
-    }
+fn suppress_contacts(core: CoreRef, timestamp: u64) -> bool {
+    let key = core.key_time();
+    key != 0 && timestamp >= key && timestamp - key < core.max_after_typing()
 }
 
-unsafe fn stick_event_locked(core: *mut alps_core, timestamp: u64, report: &[u8]) {
-    unsafe {
-        let (dx, dy) = alps_stick_delta(report);
-        f!(core, stick_buttons) = alps_stick_buttons(report);
-        if dx == 0 && dy == 0 && (f!(core, pad_buttons) | f!(core, stick_buttons)) == f!(core, sent_buttons) {
-            return;
-        }
-        let event = reserve_delivery_locked(core, false);
-        if !event.is_null() {
-            set_pointer_locked(core, event, timestamp, dx, dy);
-        }
+fn stick_event_locked(core: CoreRef, timestamp: u64, report: &[u8]) {
+    let (dx, dy) = alps_stick_delta(report);
+    core.set_stick_buttons(alps_stick_buttons(report));
+    if dx == 0 && dy == 0 && (core.pad_buttons() | core.stick_buttons()) == core.sent_buttons() {
+        return;
+    }
+    if let Some(event) = reserve_delivery_locked(core, false) {
+        set_pointer_locked(core, event, timestamp, dx, dy);
     }
 }
 
 /// The decoder supplies device-specific contact decoding. Slot history stays at the
 /// hardware index, including sparse slots and the first inactive lift frame.
-unsafe fn decode_slot(core: *const alps_core, t4: bool, report: &[u8], i: usize) -> Option<(u32, u32)> {
-    unsafe {
-        if t4 {
-            alps_t4_decode_contact(&report[T4_CONTACT_OFFSET + 5 * i..][..5], f!(core, t4_y_min), f!(core, t4_y_max))
-        } else {
-            alps_u1_decode_contact(&report[U1_CONTACT_OFFSET + 5 * i..][..5])
-        }
+fn decode_slot(core: CoreRef, t4: bool, report: &[u8], i: usize) -> Option<(u32, u32)> {
+    if t4 {
+        alps_t4_decode_contact(&report[T4_CONTACT_OFFSET + 5 * i..][..5], core.t4_y_min(), core.t4_y_max())
+    } else {
+        alps_u1_decode_contact(&report[U1_CONTACT_OFFSET + 5 * i..][..5])
     }
 }
 
-unsafe fn touch_event_locked(core: *mut alps_core, timestamp: u64, click: bool, t4: bool, report: &[u8]) {
-    unsafe {
-        let event = reserve_delivery_locked(core, false);
-        if event.is_null() {
-            return;
+fn touch_event_locked(core: CoreRef, timestamp: u64, click: bool, t4: bool, report: &[u8]) {
+    let Some(event) = reserve_delivery_locked(core, false) else { return };
+    if core.previous_thumb() >= 0 {
+        let index = core.previous_thumb() as usize;
+        if index < MAX_TOUCHES {
+            let mut contact = core.contact(index);
+            contact.thumb = 0;
+            core.set_contact(index, contact);
         }
-        if f!(core, previous_thumb) >= 0 {
-            let index = f!(core, previous_thumb) as usize;
-            if index < MAX_TOUCHES {
-                f!(core, contacts[index].thumb) = 0;
-            }
-        }
-        f!(core, previous_thumb) = -1;
-        let suppress = suppress_contacts(core, timestamp);
-        let mut count = 0u32;
-        let mut lowest_y = 0u32;
-        let mut lowest: i32 = -1;
-        for i in 0..MAX_TOUCHES {
-            let slot = addr_of_mut!((*core).contacts[i]);
-            let decoded = if suppress { None } else { decode_slot(core, t4, report, i) };
-            let active = decoded.is_some();
-            f!(slot, valid) = (active || f!(slot, active) != 0 || (f!(slot, valid) != 0 && f!(slot, button_down) != 0)) as u8;
-            f!(slot, active) = active as u8;
-            f!(slot, button_down) = click as u8;
-            f!(slot, prev_x) = f!(slot, x);
-            f!(slot, prev_y) = f!(slot, y);
-            f!(slot, timestamp) = timestamp;
-            if let Some((x, y)) = decoded {
-                f!(slot, x) = x;
-                f!(slot, y) = y;
-                count += 1;
-                if y >= lowest_y {
-                    lowest_y = y;
-                    lowest = i as i32;
-                }
-            }
-        }
-        if lowest >= 0 && (count >= 4 || click) {
-            f!(core, contacts[lowest as usize].thumb) = 1;
-            f!(core, previous_thumb) = lowest;
-        }
-        f!(core, input_timestamp) = timestamp;
-        snapshot_contacts(core, event);
-        set_pointer_locked(core, event, timestamp, 0, 0);
     }
+    core.set_previous_thumb(-1);
+    let suppress = suppress_contacts(core, timestamp);
+    let mut count = 0u32;
+    let mut lowest_y = 0u32;
+    let mut lowest: i32 = -1;
+    for i in 0..MAX_TOUCHES {
+        let mut slot = core.contact(i);
+        let decoded = if suppress { None } else { decode_slot(core, t4, report, i) };
+        let active = decoded.is_some();
+        slot.valid = (active || slot.active != 0 || (slot.valid != 0 && slot.button_down != 0)) as u8;
+        slot.active = active as u8;
+        slot.button_down = click as u8;
+        slot.prev_x = slot.x;
+        slot.prev_y = slot.y;
+        slot.timestamp = timestamp;
+        if let Some((x, y)) = decoded {
+            slot.x = x;
+            slot.y = y;
+            count += 1;
+            if y >= lowest_y {
+                lowest_y = y;
+                lowest = i as i32;
+            }
+        }
+        core.set_contact(i, slot);
+    }
+    if lowest >= 0 && (count >= 4 || click) {
+        let mut contact = core.contact(lowest as usize);
+        contact.thumb = 1;
+        core.set_contact(lowest as usize, contact);
+        core.set_previous_thumb(lowest);
+    }
+    core.set_input_timestamp(timestamp);
+    snapshot_contacts(core, event);
+    set_pointer_locked(core, event, timestamp, 0, 0);
 }
 
 /// Called with the lock held for every touchpad report: drops it while the touchpad is switched off,
 /// releasing the contacts once.
-unsafe fn drop_touchpad_report_locked(core: *mut alps_core, timestamp: u64) -> bool {
-    unsafe {
-        if atomic_u8(addr_of_mut!((*core).touchpad_disabled)).load(Ordering::Relaxed) == 0 {
-            f!(core, touchpad_released) = 0;
-            return false;
-        }
-        if f!(core, touchpad_released) == 0 {
-            f!(core, touchpad_released) = release_input_locked(core, timestamp, false) as u8;
-        }
-        true
+fn drop_touchpad_report_locked(core: CoreRef, timestamp: u64) -> bool {
+    if !core.touchpad_disabled() {
+        core.set_touchpad_released(0);
+        return false;
     }
+    if core.touchpad_released() == 0 {
+        core.set_touchpad_released(release_input_locked(core, timestamp, false) as u8);
+    }
+    true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_handle_report(core: *mut alps_core, timestamp: u64, report_id: u32, data: *const u8, len: usize) {
-    unsafe {
-        if core.is_null() || !alps_core_is_ready(core) || data.is_null() {
-            return;
-        }
+/// `data` is the report as received; the core is ready
+fn handle_report(core: CoreRef, timestamp: u64, report_id: u32, data: &[u8]) {
+    let Some((kind, size)) = alps_classify_input(core.dev_type() == ALPS_DEV_T4, report_id) else {
+        return;
+    };
+    if data.len() < size {
+        return;
+    }
+    let lid_closed = lid_closed(core);
 
-        let Some((kind, size)) = alps_classify_input(f!(core, dev_type) == ALPS_DEV_T4, report_id) else {
-            return;
-        };
-        if len < size {
-            return;
-        }
-        let lid_closed = alps_core_lid_closed(core);
+    // The report length is device-controlled: only the bytes this report kind needs are copied
+    let mut frame = [0u8; T4_INPUT_REPORT_LEN];
+    frame[..size].copy_from_slice(&data[..size]);
+    let stick = kind == ReportKind::U1Stick;
 
-        // The report length is device-controlled: only the bytes this report kind needs are copied
-        let mut frame = [0u8; T4_INPUT_REPORT_LEN];
-        ptr::copy_nonoverlapping(data, frame.as_mut_ptr(), size);
-        let stick = kind == ReportKind::U1Stick;
-
-        lock(core);
-        if alps_core_is_ready(core) && !f!(core, client).is_null() {
-            if lid_closed {
-                if f!(core, lid_released) == 0 {
-                    f!(core, lid_released) = release_input_locked(core, timestamp, true) as u8;
+    core.lock();
+    if core.is_ready() && !core.client().is_null() {
+        if lid_closed {
+            if core.lid_released() == 0 {
+                core.set_lid_released(release_input_locked(core, timestamp, true) as u8);
+            }
+        } else {
+            core.set_lid_released(0);
+            if stick {
+                if core.has_stick() != 0 {
+                    stick_event_locked(core, timestamp, &frame);
                 }
-            } else {
-                f!(core, lid_released) = 0;
-                if stick {
-                    if f!(core, has_stick) != 0 {
-                        stick_event_locked(core, timestamp, &frame);
-                    }
-                } else if !drop_touchpad_report_locked(core, timestamp) {
-                    if f!(core, dev_type) == ALPS_DEV_T4 {
-                        touch_event_locked(core, timestamp, frame[T4_BUTTON_OFFSET] != 0, true, &frame);
-                    } else {
-                        let clickpad = f!(core, u1_button_count) == 1;
-                        f!(core, pad_buttons) = alps_u1_pad_buttons(frame[1], clickpad);
-                        touch_event_locked(core, timestamp, alps_u1_click(frame[1], clickpad), false, &frame);
-                    }
+            } else if !drop_touchpad_report_locked(core, timestamp) {
+                if core.dev_type() == ALPS_DEV_T4 {
+                    touch_event_locked(core, timestamp, frame[T4_BUTTON_OFFSET] != 0, true, &frame);
+                } else {
+                    let clickpad = core.u1_button_count() == 1;
+                    core.set_pad_buttons(alps_u1_pad_buttons(frame[1], clickpad));
+                    touch_event_locked(core, timestamp, alps_u1_click(frame[1], clickpad), false, &frame);
                 }
             }
         }
-        unlock_and_deliver(core);
+    }
+    unlock_and_deliver(core);
+}
+
+// ---- lid state, client and keyboard interaction ----
+
+fn lid_closed(core: CoreRef) -> bool {
+    let state = core.lid_state();
+    if state == ALPS_LID_UNKNOWN {
+        return core.lid_query().unwrap_or(false);
+    }
+    state != ALPS_LID_OPEN
+}
+
+fn open_client(core: CoreRef, client: *mut c_void) {
+    if client.is_null() {
+        return;
+    }
+    core.client_retain(client);
+    core.lock();
+    // A second open must not leak the first retain
+    let previous = core.client();
+    if previous != client {
+        core.set_sent_buttons(0);
+    }
+    core.store_client(client);
+    core.unlock();
+    if !previous.is_null() {
+        core.client_release(previous);
     }
 }
 
-// ---- lid state ----
-
-unsafe fn lid_cell<'a>(core: *const alps_core) -> &'a AtomicU32 {
-    unsafe { AtomicU32::from_ptr(addr_of!((*core).lid_state) as *mut u32) }
+fn close_client(core: CoreRef, client: *mut c_void) -> bool {
+    core.lock();
+    let mut previous: *mut c_void = null_mut();
+    if !client.is_null() && core.client() == client {
+        previous = core.client();
+        core.store_client(null_mut());
+    }
+    core.unlock();
+    if previous.is_null() {
+        return false;
+    }
+    core.client_release(previous);
+    true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_lid_notification(core: *mut alps_core, closed: bool) {
-    unsafe {
-        if core.is_null() {
-            return;
-        }
-        lid_cell(core).store(if closed { ALPS_LID_CLOSED } else { ALPS_LID_OPEN }, Ordering::Release);
+fn release_client(core: CoreRef) {
+    core.lock();
+    let previous = core.client();
+    core.store_client(null_mut());
+    core.unlock();
+    if !previous.is_null() {
+        core.client_release(previous);
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_lid_snapshot(core: *mut alps_core, closed: bool) {
-    unsafe {
-        if core.is_null() {
-            return;
-        }
-        // A notification during registration takes precedence over this snapshot.
-        let _ = lid_cell(core).compare_exchange(
-            ALPS_LID_UNKNOWN,
-            if closed { ALPS_LID_CLOSED } else { ALPS_LID_OPEN },
-            Ordering::Release,
-            Ordering::Relaxed,
-        );
+fn set_touchpad_enabled(core: CoreRef, enable: bool, timestamp: u64) {
+    core.lock();
+    core.set_touchpad_disabled(!enable);
+    // Lift the fingers right away instead of waiting for the next report
+    if !enable && core.touchpad_released() == 0 {
+        core.set_touchpad_released(release_input_locked(core, timestamp, false) as u8);
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_lid_closed(core: *const alps_core) -> bool {
-    unsafe {
-        let state = lid_cell(core).load(Ordering::Acquire);
-        if state == ALPS_LID_UNKNOWN {
-            return match f!(core, ops.lid_query) {
-                Some(query) => query(f!(core, ops.ctx)),
-                None => false,
-            };
-        }
-        state != ALPS_LID_OPEN
+    if enable {
+        core.set_touchpad_released(0);
     }
-}
-
-// ---- client and keyboard interaction ----
-
-unsafe fn client_cell<'a>(core: *const alps_core) -> &'a AtomicPtr<c_void> {
-    unsafe { AtomicPtr::from_ptr(addr_of!((*core).client) as *mut *mut c_void) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_open_client(core: *mut alps_core, client: *mut c_void) {
-    unsafe {
-        if core.is_null() || client.is_null() {
-            return;
-        }
-        client_retain(core, client);
-        lock(core);
-        // A second open must not leak the first retain
-        let previous = f!(core, client);
-        if previous != client {
-            f!(core, sent_buttons) = 0;
-        }
-        client_cell(core).store(client, Ordering::Release);
-        unlock(core);
-        if !previous.is_null() {
-            client_release(core, previous);
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_close_client(core: *mut alps_core, client: *mut c_void) -> bool {
-    unsafe {
-        if core.is_null() {
-            return false;
-        }
-        lock(core);
-        let mut previous: *mut c_void = null_mut();
-        if !client.is_null() && f!(core, client) == client {
-            previous = f!(core, client);
-            client_cell(core).store(null_mut(), Ordering::Release);
-        }
-        unlock(core);
-        if previous.is_null() {
-            return false;
-        }
-        client_release(core, previous);
-        true
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_release_client(core: *mut alps_core) {
-    unsafe {
-        if core.is_null() {
-            return;
-        }
-        lock(core);
-        let previous = f!(core, client);
-        client_cell(core).store(null_mut(), Ordering::Release);
-        unlock(core);
-        if !previous.is_null() {
-            client_release(core, previous);
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_client(core: *const alps_core) -> *mut c_void {
-    // No lock: open-state queries may come from contexts that hold it. The pointer is only compared.
-    unsafe { client_cell(core).load(Ordering::Acquire) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_set_touchpad_enabled(core: *mut alps_core, enable: bool, timestamp: u64) {
-    unsafe {
-        if core.is_null() {
-            return;
-        }
-        lock(core);
-        atomic_u8(addr_of_mut!((*core).touchpad_disabled)).store(!enable as u8, Ordering::Relaxed);
-        // Lift the fingers right away instead of waiting for the next report
-        if !enable && f!(core, touchpad_released) == 0 {
-            f!(core, touchpad_released) = release_input_locked(core, timestamp, false) as u8;
-        }
-        if enable {
-            f!(core, touchpad_released) = 0;
-        }
-        unlock_and_deliver(core);
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_touchpad_enabled(core: *const alps_core) -> bool {
-    unsafe { atomic_u8(addr_of!((*core).touchpad_disabled) as *mut u8).load(Ordering::Relaxed) == 0 }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn alps_core_key_pressed(core: *mut alps_core, absolute_time: u64) {
-    unsafe {
-        if core.is_null() {
-            return;
-        }
-        AtomicU64::from_ptr(addr_of_mut!((*core).key_time)).store(absolute_time, Ordering::Release);
-    }
+    unlock_and_deliver(core);
 }
 
 #[cfg(not(test))]

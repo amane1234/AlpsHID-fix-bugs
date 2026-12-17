@@ -272,11 +272,14 @@ mod exports {
     #[no_mangle]
     pub unsafe extern "C" fn alps_rs_t4_decode_contact(slot: *const u8, y_min: u32, y_max: u32, x: *mut u32, y: *mut u32) -> bool {
         match alps_t4_decode_contact(unsafe { slice::from_raw_parts(slot, 5) }, y_min, y_max) {
-            Some((px, py)) => unsafe {
-                *x = px;
-                *y = py;
+            Some((px, py)) => {
+                // SAFETY: the test passes two writable u32
+                unsafe {
+                    *x = px;
+                    *y = py;
+                }
                 true
-            },
+            }
             None => false,
         }
     }
@@ -284,11 +287,14 @@ mod exports {
     #[no_mangle]
     pub unsafe extern "C" fn alps_rs_u1_decode_contact(slot: *const u8, x: *mut u32, y: *mut u32) -> bool {
         match alps_u1_decode_contact(unsafe { slice::from_raw_parts(slot, 5) }) {
-            Some((px, py)) => unsafe {
-                *x = px;
-                *y = py;
+            Some((px, py)) => {
+                // SAFETY: the test passes two writable u32
+                unsafe {
+                    *x = px;
+                    *y = py;
+                }
                 true
-            },
+            }
             None => false,
         }
     }
@@ -332,10 +338,11 @@ mod exports {
     #[no_mangle]
     pub unsafe extern "C" fn alps_rs_parse_t4_reply(reply: *const u8, address: u32, value: *mut u8) -> bool {
         match alps_parse_t4_reply(unsafe { slice::from_raw_parts(reply, T4_FEATURE_REPORT_LEN) }, address) {
-            Some(v) => unsafe {
-                *value = v;
+            Some(v) => {
+                // SAFETY: the test passes a writable byte
+                unsafe { *value = v };
                 true
-            },
+            }
             None => false,
         }
     }
@@ -348,10 +355,11 @@ mod exports {
     #[no_mangle]
     pub unsafe extern "C" fn alps_rs_u1_geometry(lx: u8, ly: u8, px: u8, py: u8, resolution: u8, g: *mut alps_geometry) -> bool {
         match alps_u1_geometry(lx, ly, px, py, resolution) {
-            Some(v) => unsafe {
-                *g = v;
+            Some(v) => {
+                // SAFETY: the test passes a writable alps_geometry
+                unsafe { *g = v };
                 true
-            },
+            }
             None => false,
         }
     }
@@ -364,19 +372,14 @@ mod exports {
     /// 0 none, 1 T4 touch, 2 U1 touch, 3 U1 stick
     #[no_mangle]
     pub unsafe extern "C" fn alps_rs_classify(is_t4: bool, report_id: u32, size: *mut u32) -> u32 {
-        match alps_classify_input(is_t4, report_id) {
-            Some((kind, n)) => unsafe {
-                *size = n as u32;
-                match kind {
-                    ReportKind::T4Touch => 1,
-                    ReportKind::U1Touch => 2,
-                    ReportKind::U1Stick => 3,
-                }
-            },
-            None => unsafe {
-                *size = 0;
-                0
-            },
-        }
+        let (code, n) = match alps_classify_input(is_t4, report_id) {
+            Some((ReportKind::T4Touch, n)) => (1, n as u32),
+            Some((ReportKind::U1Touch, n)) => (2, n as u32),
+            Some((ReportKind::U1Stick, n)) => (3, n as u32),
+            None => (0, 0),
+        };
+        // SAFETY: the test passes a writable u32
+        unsafe { *size = n };
+        code
     }
 }
