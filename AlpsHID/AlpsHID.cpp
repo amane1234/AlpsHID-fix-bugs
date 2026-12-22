@@ -247,10 +247,13 @@ void AlpsHIDEventDriver::handleInterruptReport(AbsoluteTime timestamp, IOMemoryD
 }
 
 bool AlpsHIDEventDriver::start(IOService* provider) {
+    // Ignoring touches right after a key press is opt-in; 0 turns it off in the core
     uint64_t quiet_ns = 500000000;
     OSNumber* quiet = OSDynamicCast(OSNumber, getProperty("QuietTimeAfterTyping"));
     if (quiet != nullptr)
         quiet_ns = quiet->unsigned64BitValue() * 1000000;
+    if (getProperty("SuppressTouchWhileTyping") != kOSBooleanTrue)
+        quiet_ns = 0;
     uint64_t max_after_typing = 0;
     nanoseconds_to_absolutetime(quiet_ns, &max_after_typing);
     core.max_after_typing = max_after_typing;

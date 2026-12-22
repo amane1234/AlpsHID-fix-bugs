@@ -46,9 +46,11 @@
 			<key>IOProviderClass</key>
 			<string>IOHIDInterface</string>
 			<key>QuietTimeAfterTyping</key>
-			<integer>1</integer>
+			<integer>500</integer>
 			<key>RM,deliverNotifications</key>
 			<true/>
+			<key>SuppressTouchWhileTyping</key>
+			<false/>
 		</dict>
 	</dict>
 	<key>NSHumanReadableCopyright</key>

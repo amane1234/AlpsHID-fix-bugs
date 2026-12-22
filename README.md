@@ -12,6 +12,10 @@ The driver logic of `AlpsHID/AlpsCore.c` is ported to Rust (`AlpsCoreRust/`) wit
 Should work when injected via Clover or OC, but you do need VoodooI2C / VoodooI2CHID.
 Use the supplied VoodooI2CHID as it contains a fix not yet implemented in the main version.
 
+# Ignoring touches while typing
+
+Off by default. To turn it on, set `SuppressTouchWhileTyping` to `true` in `AlpsHID.kext/Contents/Info.plist` and reboot. `QuietTimeAfterTyping` in the same file is how long touches are ignored after a key press, in milliseconds (500). Key presses are reported by VoodooPS2Keyboard.
+
 # Supported hardware
 
 - Dell
@@ -131,10 +135,12 @@ List of devices that match the ProductIDs above, found using http://linux-hardwa
 
 # Building AlpsHID
 
+Building needs a Rust toolchain with the Intel target: `rustup target add x86_64-apple-darwin`.
+
 To build
 ```
-git clone https://github.com/blankmac/AlpsHID.git
-cd AlpsHID
+git clone https://github.com/amane1234/AlpsHID-fix-bugs.git
+cd AlpsHID-fix-bugs
 git submodule init && git submodule update
 ```
 
